@@ -2,6 +2,7 @@ mod auth;
 mod comment;
 mod delete;
 mod download;
+mod download_record;
 mod follow;
 mod logger;
 mod settings;
@@ -73,9 +74,14 @@ pub fn run() {
             download::open_download_directory,
             download::get_download_tasks,
             download::save_download_task,
+            download::normalize_unfinished_tasks,
             download::remove_download_tasks,
             download::set_download_paused,
             download::cancel_download,
+            download_record::search_download_records,
+            download_record::delete_download_records,
+            download_record::export_download_records,
+            download_record::import_download_records,
             delete::get_delete_posts,
             delete::set_delete_search_paused,
             delete::set_delete_search_cancelled,

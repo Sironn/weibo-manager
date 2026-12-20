@@ -1,4 +1,4 @@
-use crate::{auth::SessionStore, logger::write_log, settings};
+use crate::{auth::SessionStore, download_record, logger::write_log, settings};
 use chrono::DateTime;
 use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, COOKIE, REFERER, USER_AGENT};
@@ -87,6 +87,22 @@ async fn wait_download_resume(control: &DownloadTaskControl, guard: &mut Downloa
     if control.cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("下载任务已取消。".into()); }
     Ok(())
 }
+/// 重试等待：分片休眠，能及时响应暂停（挂起并等待恢复）和取消。
+async fn wait_download_retry(control: &DownloadTaskControl, guard: &mut DownloadExecutionGuard, gate: &crate::task_execution::TaskExecutionGate, delay_ms: u64) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(delay_ms);
+    loop {
+        if control.cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err("下载任务已取消。".into()); }
+        if control.paused.load(std::sync::atomic::Ordering::Acquire) {
+            wait_download_resume(control, guard, gate).await?;
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline { return Ok(()); }
+        let slice = deadline.saturating_duration_since(now).min(Duration::from_millis(50));
+        tokio::time::sleep(slice).await;
+    }
+}
+
 #[tauri::command]
 pub async fn set_download_paused(task_id: u64, paused: bool, control: State<'_, DownloadControl>) -> Result<bool, String> {
     let task = task_control(&control, task_id);
@@ -133,7 +149,18 @@ pub struct DownloadTaskConfig {
     pub folder_template: String,
     #[serde(default)]
     pub modify_file_time: bool,
+    #[serde(default = "default_live_photo_mode")]
+    pub live_photo_mode: String,
+    #[serde(default)]
+    pub download_video_cover: bool,
+    #[serde(default = "default_download_record_enabled")]
+    pub download_record_enabled: bool,
+    #[serde(default = "default_download_record_mode")]
+    pub download_record_mode: String,
 }
+fn default_live_photo_mode() -> String { "both".into() }
+fn default_download_record_enabled() -> bool { true }
+fn default_download_record_mode() -> String { "database".into() }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadTaskRecord {
@@ -221,9 +248,9 @@ pub async fn select_download_directory(app: AppHandle, initial_dir: String) -> R
 }
 
 #[tauri::command]
-pub fn create_download_task(app: AppHandle, users: Vec<String>, title: String, download_dir: String, date_from: String, date_to: String, media_type: String, modify_file_time: bool, file_template: String, folder_template: String, user_details: Vec<DownloadUserDetail>) -> Result<DownloadTaskRecord, String> {
+pub fn create_download_task(app: AppHandle, users: Vec<String>, title: String, download_dir: String, date_from: String, date_to: String, media_type: String, modify_file_time: bool, live_photo_mode: String, download_video_cover: bool, download_record_enabled: bool, download_record_mode: String, file_template: String, folder_template: String, user_details: Vec<DownloadUserDetail>) -> Result<DownloadTaskRecord, String> {
     if users.is_empty() { return Err("请先添加至少一个目标用户。".into()); }
-    let config = DownloadTaskConfig { users: users.clone(), user_details, download_dir, date_from, date_to, media_type, modify_file_time, file_template, folder_template };
+    let config = DownloadTaskConfig { users: users.clone(), user_details, download_dir, date_from, date_to, media_type, modify_file_time, live_photo_mode, download_video_cover, download_record_enabled, download_record_mode, file_template, folder_template };
     let mut db = task_db(&app)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("无法锁定下载任务记录：{e}"))?;
@@ -261,6 +288,41 @@ pub fn save_download_task(app: AppHandle, task: DownloadTaskRecord) -> Result<()
         .map_err(|e| format!("更新下载任务失败：{e}"))?;
     Ok(())
 }
+/// 启动时把上次遗留的所有未完成任务（执行中、暂停中、排队中）统一改为「已暂停」，不自动继续执行。
+#[tauri::command]
+pub fn normalize_unfinished_tasks(app: AppHandle) -> Result<(), String> {
+    let mut db = task_db(&app)?;
+    let rows: Vec<(String, String, String)> = {
+        let mut statement = db.prepare("SELECT id, kind, detail FROM tasks WHERE state IN ('执行中','暂停中','排队中')")
+            .map_err(|e| format!("读取未完成任务失败：{e}"))?;
+        let mapped = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| format!("读取未完成任务失败：{e}"))?;
+        let mut out = Vec::new();
+        for row in mapped { out.push(row.map_err(|e| format!("读取未完成任务失败：{e}"))?); }
+        out
+    };
+    if rows.is_empty() { return Ok(()); }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("无法开始任务状态纠正事务：{e}"))?;
+    for (id, kind, raw) in rows {
+        let detail = if kind == "下载" { "已暂停，点击开始后继续下载" } else { "已暂停，点击继续后开始执行" };
+        let json = match serde_json::from_str::<Value>(&raw) {
+            Ok(mut value) => {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("state".into(), Value::String("已暂停".into()));
+                    object.insert("detail".into(), Value::String(detail.into()));
+                }
+                serde_json::to_string(&value).unwrap_or(raw)
+            }
+            Err(_) => raw,
+        };
+        tx.execute("UPDATE tasks SET state='已暂停', detail=?2 WHERE id=?1", params![id, json])
+            .map_err(|e| format!("保存任务暂停状态失败：{e}"))?;
+    }
+    tx.commit().map_err(|e| format!("提交任务状态纠正失败：{e}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn remove_download_tasks(app: AppHandle, task_ids: Vec<u64>, control: State<'_, DownloadControl>) -> Result<Vec<u64>, String> {
     let active_controls = task_ids.iter().map(|id| (*id, task_control(&control, *id))).collect::<Vec<_>>();
@@ -391,51 +453,223 @@ fn ext_from_url(raw: &str, fallback: &str) -> String {
     if ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) { ext } else { fallback.into() }
 }
 
-fn replace_template(template: &str, user: &str, post_time: &str, post_id: &str, index: usize, ext: &str) -> String {
-    let rendered = template
-        .replace("%USER_SCREEN_NAME%", user)
-        .replace("%POST_TIME%", post_time)
-        .replace("%POST_ID%", post_id)
-        .replace("%MEDIA_INDEX%", &format!("{index:02}"))
-        .replace("%EXT%", &format!(".{ext}"));
-    safe_name(&rendered)
+struct NamingContext<'a> {
+    user: &'a str,
+    user_id: &'a str,
+    post_datetime: &'a str,
+    post_date: &'a str,
+    post_id: &'a str,
+    post_bid: &'a str,
+    media_index: usize,
+    media_id: &'a str,
 }
 
-fn extract_media(post: &Value, requested_type: &str) -> Vec<(String, String, String)> {
-    let mut found = Vec::new();
+// 已知占位符替换完后，剩余的大写 %TOKEN% 一律当作未知变量移除，和前端预览保持一致。
+fn strip_unknown_placeholders(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        result.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let token = &after[..end];
+            if !token.is_empty() && token.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        result.push('%');
+        rest = after;
+    }
+    result.push_str(rest);
+    result
+}
+
+// 模板只负责拼基础名，扩展名由下载逻辑按真实媒体类型统一追加。
+fn render_template(template: &str, ctx: &NamingContext) -> String {
+    let rendered = template
+        .replace("%USER_SCREEN_NAME%", ctx.user)
+        .replace("%USER_ID%", ctx.user_id)
+        .replace("%POST_DATETIME%", ctx.post_datetime)
+        .replace("%POST_DATE%", ctx.post_date)
+        .replace("%POST_BID%", ctx.post_bid)
+        .replace("%POST_ID%", ctx.post_id)
+        .replace("%MEDIA_INDEX%", &ctx.media_index.to_string())
+        .replace("%MEDIA_ID%", ctx.media_id);
+    strip_unknown_placeholders(&rendered)
+}
+
+fn folder_name(template: &str, ctx: &NamingContext) -> String {
+    safe_name(&render_template(template, ctx))
+}
+
+fn media_filename(template: &str, ctx: &NamingContext, ext: &str) -> String {
+    let base = safe_name(&render_template(template, ctx));
+    let ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if ext.is_empty() { return base; }
+    let base: String = base.chars().take(100usize.saturating_sub(ext.len() + 1)).collect();
+    let base = base.trim_end_matches(['.', ' ']);
+    format!("{base}.{ext}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaKind { Image, Video, LivePhoto }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileRole { Main, Cover, LiveStill, LiveMotion }
+
+impl FileRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            FileRole::Main => "main",
+            FileRole::Cover => "cover",
+            FileRole::LiveStill => "live_still",
+            FileRole::LiveMotion => "live_motion",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MediaFile { url: String, ext: String, role: FileRole }
+
+#[derive(Debug, Clone)]
+struct MediaUnit { id: String, kind: MediaKind, files: Vec<MediaFile> }
+
+fn first_http(value: Option<&Value>) -> Option<String> {
+    value.and_then(Value::as_str).filter(|v| v.starts_with("http")).map(str::to_string)
+}
+
+fn pic_url(pic: &Value) -> Option<String> {
+    first_http(pic.pointer("/large/url")).or_else(|| first_http(pic.get("url")))
+}
+
+fn media_id_from_url(raw: &str) -> String {
+    url::Url::parse(raw).ok()
+        .and_then(|parsed| parsed.path_segments().and_then(|segments| segments.filter(|part| !part.is_empty()).last().map(|part| part.split('.').next().unwrap_or(part).to_string())))
+        .unwrap_or_default()
+}
+
+fn strip_object_prefix(value: &str) -> String {
+    value.split_once(':').map(|(_, rest)| rest).unwrap_or(value).to_string()
+}
+
+// 一条微博的媒体按「单元」建模：普通图片、普通视频、实况照片各算一个单元。
+// 视频封面跟随视频，实况静态图和实况视频跟随实况单元，它们不单独占编号。
+fn extract_media_units(post: &Value) -> Vec<MediaUnit> {
     let mblog = post.get("mblog").unwrap_or(post);
-    if requested_type != "video" && requested_type != "livephoto" {
-        if let Some(pics) = mblog.get("pics").and_then(Value::as_array) {
-            for pic in pics {
-                let url = pic.pointer("/large/url").and_then(Value::as_str)
-                    .or_else(|| pic.get("url").and_then(Value::as_str));
-                if let Some(url) = url.filter(|v| v.starts_with("http")) {
-                    found.push((url.to_string(), "image".to_string(), "jpg".to_string()));
+    let mut units: Vec<MediaUnit> = Vec::new();
+    let mut unit_by_pid: HashMap<String, usize> = HashMap::new();
+    let mut video_cover: Option<String> = None;
+    let live_fallback: Vec<String> = mblog.get("live_photo").and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).filter(|v| v.starts_with("http")).map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut live_cursor = 0usize;
+
+    if let Some(pics) = mblog.get("pics").and_then(Value::as_array) {
+        for pic in pics {
+            let pic_type = pic.get("type").and_then(Value::as_str).unwrap_or("");
+            if pic_type == "video" {
+                // pics 里的 video 是视频封面，不单独成为图片单元。
+                if video_cover.is_none() { video_cover = pic_url(pic); }
+                continue;
+            }
+            let Some(url) = pic_url(pic) else { continue };
+            let pid = pic.get("pid").and_then(Value::as_str).unwrap_or("").to_string();
+            let id = if pid.is_empty() { media_id_from_url(&url) } else { pid.clone() };
+            let ext = ext_from_url(&url, "jpg");
+            if pic_type == "livephoto" {
+                let mut files = vec![MediaFile { url, ext, role: FileRole::LiveStill }];
+                let motion = pic.get("videoSrc").and_then(Value::as_str).filter(|v| v.starts_with("http")).map(str::to_string)
+                    .or_else(|| live_fallback.get(live_cursor).cloned());
+                live_cursor += 1;
+                if let Some(motion) = motion {
+                    let motion_ext = ext_from_url(&motion, "mov");
+                    files.push(MediaFile { url: motion, ext: motion_ext, role: FileRole::LiveMotion });
                 }
-            }
-        }
-        if found.is_empty() {
-            if let Some(url) = mblog.get("original_pic").and_then(Value::as_str).filter(|v| v.starts_with("http")) {
-                found.push((url.to_string(), "image".to_string(), "jpg".to_string()));
-            }
-        }
-    }
-    if requested_type == "all" || requested_type == "video" {
-        if let Some(url) = mblog.pointer("/page_info/media_info/stream_url_hd").and_then(Value::as_str)
-            .or_else(|| mblog.pointer("/page_info/media_info/stream_url").and_then(Value::as_str))
-            .filter(|v| v.starts_with("http")) {
-            found.push((url.to_string(), "video".to_string(), "mp4".to_string()));
-        }
-    }
-    if requested_type == "all" || requested_type == "livephoto" {
-        if let Some(items) = mblog.get("live_photo").and_then(Value::as_array) {
-            for item in items.iter().filter_map(Value::as_str).filter(|v| v.starts_with("http")) {
-                let ext = ext_from_url(item, "mov");
-                found.push((item.to_string(), "livephoto".to_string(), ext));
+                if !pid.is_empty() { unit_by_pid.insert(pid, units.len()); }
+                units.push(MediaUnit { id, kind: MediaKind::LivePhoto, files });
+            } else {
+                if !pid.is_empty() { unit_by_pid.insert(pid, units.len()); }
+                units.push(MediaUnit { id, kind: MediaKind::Image, files: vec![MediaFile { url, ext, role: FileRole::Main }] });
             }
         }
     }
-    found
+    if units.is_empty() && mblog.pointer("/page_info/type").and_then(Value::as_str) != Some("video") {
+        if let Some(url) = first_http(mblog.get("original_pic")) {
+            units.push(MediaUnit { id: media_id_from_url(&url), kind: MediaKind::Image, files: vec![MediaFile { url: url.clone(), ext: ext_from_url(&url, "jpg"), role: FileRole::Main }] });
+        }
+    }
+    if video_cover.is_none() {
+        video_cover = first_http(mblog.pointer("/page_info/page_pic/url"));
+    }
+
+    let mut video_unit: Option<MediaUnit> = None;
+    if let Some(page_info) = mblog.get("page_info").filter(|pi| pi.get("type").and_then(Value::as_str) == Some("video")) {
+        let video_url = first_http(page_info.pointer("/media_info/stream_url_hd"))
+            .or_else(|| first_http(page_info.pointer("/media_info/stream_url")));
+        if let Some(url) = video_url {
+            let id = page_info.get("object_id").map(|value| value.as_str().map(strip_object_prefix).unwrap_or_else(|| value.to_string())).unwrap_or_default();
+            let mut files = vec![MediaFile { url: url.clone(), ext: ext_from_url(&url, "mp4"), role: FileRole::Main }];
+            if let Some(cover) = video_cover {
+                let ext = ext_from_url(&cover, "jpg");
+                files.push(MediaFile { url: cover, ext, role: FileRole::Cover });
+            }
+            video_unit = Some(MediaUnit { id, kind: MediaKind::Video, files });
+        }
+    }
+
+    // 按微博展示顺序组装：mix_media_ids 优先，缺失时退回 pics 顺序 + 视频最后。
+    let mut ordered: Vec<MediaUnit> = Vec::new();
+    let mix_ids: Vec<&str> = mblog.get("mix_media_ids").and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if !mix_ids.is_empty() {
+        let video_ori = mblog.pointer("/page_info/url_ori").and_then(Value::as_str);
+        let mut used = vec![false; units.len()];
+        let mut video_used = false;
+        for id in mix_ids {
+            if let Some(&index) = unit_by_pid.get(id) {
+                if !used[index] { used[index] = true; ordered.push(units[index].clone()); }
+            } else if let Some(video) = video_unit.as_ref() {
+                if !video_used && video_ori == Some(id) { video_used = true; ordered.push(video.clone()); }
+            }
+        }
+        for (index, unit) in units.iter().enumerate() {
+            if !used[index] { ordered.push(unit.clone()); }
+        }
+        if let Some(video) = video_unit {
+            if !video_used { ordered.push(video); }
+        }
+    } else {
+        ordered.extend(units);
+        if let Some(video) = video_unit { ordered.push(video); }
+    }
+    ordered
+}
+
+fn unit_is_included(kind: MediaKind, requested_type: &str) -> bool {
+    match requested_type {
+        "images" => matches!(kind, MediaKind::Image | MediaKind::LivePhoto),
+        "video" => kind == MediaKind::Video,
+        "livephoto" => kind == MediaKind::LivePhoto,
+        _ => true,
+    }
+}
+
+fn file_is_included(role: FileRole, live_photo_mode: &str, download_video_cover: bool) -> bool {
+    match role {
+        FileRole::Cover => download_video_cover,
+        FileRole::LiveStill => live_photo_mode != "video",
+        FileRole::LiveMotion => live_photo_mode != "image",
+        FileRole::Main => true,
+    }
+}
+
+fn media_kind_label(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "image",
+        MediaKind::Video => "video",
+        MediaKind::LivePhoto => "livephoto",
+    }
 }
 
 fn apply_file_times(path: &Path, post_time: &DateTime<chrono::FixedOffset>) -> Result<String, String> {
@@ -489,6 +723,11 @@ pub async fn download_media(
     file_template: String,
     folder_template: String,
     modify_file_time: bool,
+    live_photo_mode: String,
+    download_video_cover: bool,
+    download_record_enabled: bool,
+    download_record_mode: String,
+    force: bool,
     control: State<'_, DownloadControl>,
     execution_gate: State<'_, crate::task_execution::TaskExecutionGate>,
 ) -> Result<Vec<DownloadSummary>, String> {
@@ -509,6 +748,9 @@ pub async fn download_media(
     }
     let root = resolve_download_root(&app, &download_dir)?;
     fs::create_dir_all(&root).map_err(|e| format!("无法创建下载目录：{e}"))?;
+    // 下载记录库在任务开始时打开一次，循环内复用；关闭记录开关时完全不接触数据库。
+    let mut record_db = if download_record_enabled { Some(download_record::open_record_db(&app)?) } else { None };
+    let check_target_file = download_record_mode == "both";
     let client = reqwest::Client::builder().timeout(Duration::from_secs(45)).redirect(reqwest::redirect::Policy::limited(5)).build()
         .map_err(|e| format!("创建下载客户端失败：{e}"))?;
     let media_filter = match media_type.as_str() {
@@ -531,43 +773,74 @@ pub async fn download_media(
         let mut since_id = String::new();
         let mut empty_pages = 0usize;
         let mut display_name = uid.clone();
-        let mut user_folder = root.join(safe_name(&replace_template(&folder_template, &uid, "", "", 0, "")));
-        let mut total = 0usize;
+        let folder_ctx = NamingContext { user: &uid, user_id: &uid, post_datetime: "", post_date: "", post_id: "", post_bid: "", media_index: 0, media_id: "" };
+        let mut user_folder = root.join(folder_name(&folder_template, &folder_ctx));
 
         loop {
             wait_download_resume(&task_control, &mut _execution_guard, &execution_gate).await?;
             if page > 100 { break; }
             let endpoint = format!("https://m.weibo.cn/api/container/getIndex?type=uid&value={uid}&containerid=107603{uid}");
-            let mut request = client.get(&endpoint)
-                .header(COOKIE, &cookie)
-                .header(REFERER, "https://m.weibo.cn/")
-                .header(ACCEPT, "application/json, text/plain, */*")
-                .header(USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1");
-            if !since_id.is_empty() {
-                request = request.query(&[("since_id", since_id.as_str())]);
-            }
-            let response = request.send().await
-                .map_err(|e| format!("读取用户 {uid} 第 {page} 页失败：{e}"))?;
-            if !response.status().is_success() {
-                return Err(format!("读取用户 {uid} 失败：微博返回 HTTP {}。", response.status()));
-            }
-            let body: Value = response.json().await.map_err(|e| format!("解析用户 {uid} 的微博数据失败：{e}"))?;
-            let api_ok = body.get("ok").and_then(|v| {
-                v.as_i64().map(|n| n == 1).or_else(|| v.as_str().map(|s| s == "1"))
-            }).unwrap_or(false);
-            if !api_ok {
-                let api_message = body.get("msg").and_then(Value::as_str)
-                    .or_else(|| body.pointer("/data/msg").and_then(Value::as_str))
-                    .unwrap_or("接口未提供错误说明");
-                // 参考 WeiboAlbumDownloader：移动端时间线通过 since_id 游标翻页。
-                // 到达末尾时接口可能返回“这里还没有内容”，这是正常结束而不是下载失败。
-                if page > 1 && (api_message.contains("这里还没有内容") || api_message.contains("暂无数据")) {
-                    break;
+            let mut page_body: Option<Value> = None;
+            let mut reached_end = false;
+            for attempt in 1..=4usize {
+                let mut request = client.get(&endpoint)
+                    .header(COOKIE, &cookie)
+                    .header(REFERER, "https://m.weibo.cn/")
+                    .header(ACCEPT, "application/json, text/plain, */*")
+                    .header(USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1");
+                if !since_id.is_empty() {
+                    request = request.query(&[("since_id", since_id.as_str())]);
                 }
-                let api_code = body.get("errno").or_else(|| body.get("error_code"))
-                    .map(Value::to_string).unwrap_or_else(|| "未知".into());
-                return Err(format!("读取用户 {uid} 第 {page} 次请求失败：微博接口拒绝请求（错误码 {api_code}，说明：{api_message}）。请确认 UID 正确且 Cookie 仍有效。"));
+                let attempt_result: Result<Option<Value>, String> = match request.send().await {
+                    Ok(response) if response.status().is_success() => {
+                        match response.json::<Value>().await {
+                            Ok(body) => {
+                                let api_ok = body.get("ok").and_then(|v| {
+                                    v.as_i64().map(|n| n == 1).or_else(|| v.as_str().map(|s| s == "1"))
+                                }).unwrap_or(false);
+                                if api_ok {
+                                    Ok(Some(body))
+                                } else {
+                                    let api_message = body.get("msg").and_then(Value::as_str)
+                                        .or_else(|| body.pointer("/data/msg").and_then(Value::as_str))
+                                        .unwrap_or("接口未提供错误说明");
+                                    // 参考 WeiboAlbumDownloader：移动端时间线通过 since_id 游标翻页。
+                                    // 到达末尾时接口可能返回“这里还没有内容”，这是正常结束而不是下载失败。
+                                    if page > 1 && (api_message.contains("这里还没有内容") || api_message.contains("暂无数据")) {
+                                        Ok(None)
+                                    } else {
+                                        let api_code = body.get("errno").or_else(|| body.get("error_code"))
+                                            .map(Value::to_string).unwrap_or_else(|| "未知".into());
+                                        Err(format!("微博接口拒绝请求（错误码 {api_code}，说明：{api_message}）"))
+                                    }
+                                }
+                            }
+                            Err(error) => Err(format!("解析微博数据失败：{error}")),
+                        }
+                    }
+                    Ok(response) => Err(format!("微博返回 HTTP {}", response.status())),
+                    Err(error) => Err(format!("请求失败：{error}")),
+                };
+                match attempt_result {
+                    Ok(Some(body)) => { page_body = Some(body); break; }
+                    Ok(None) => { reached_end = true; break; }
+                    Err(reason) => {
+                        if attempt <= 3 {
+                            let wait_ms: u64 = match attempt { 1 => 1000, 2 => 2000, _ => 4000 };
+                            let _ = write_log(&app, "WARN", "download", &format!("读取用户 {uid} 第 {page} 页失败（第 {attempt} 次）：{reason}；{} 秒后重试", wait_ms / 1000));
+                            wait_download_retry(&task_control, &mut _execution_guard, &execution_gate, wait_ms).await?;
+                        } else {
+                            let _ = write_log(&app, "ERROR", "download", &format!("读取用户 {uid} 第 {page} 页失败（第 {attempt} 次）：{reason}；已重试 3 次，记该页失败并继续后续用户"));
+                        }
+                    }
+                }
             }
+            if reached_end { break; }
+            let Some(body) = page_body else {
+                // 当前页重试后仍失败：游标来自本页响应，无法取得后续页游标，记一次失败后结束该用户翻页并继续下一个用户。
+                failed += 1;
+                break;
+            };
             let next_since_id = body.pointer("/data/cardlistInfo/since_id").and_then(Value::as_str)
                 .map(str::to_string)
                 .or_else(|| body.pointer("/data/cardlistInfo/since_id").and_then(Value::as_i64).map(|id| id.to_string()))
@@ -586,116 +859,165 @@ pub async fn download_media(
                 let post_date = post_time.get(..10).unwrap_or(&post_time).to_string();
                 if !date_from.is_empty() && !post_date.is_empty() && post_date < date_from { continue; }
                 if !date_to.is_empty() && !post_date.is_empty() && post_date > date_to { continue; }
+                let account_name = post.pointer("/user/screen_name").and_then(Value::as_str).unwrap_or("");
                 let name = post.pointer("/user/screen_name").and_then(Value::as_str).unwrap_or(&uid);
                 if display_name == uid {
                     display_name = name.to_string();
-                    user_folder = root.join(safe_name(&replace_template(&folder_template, &display_name, "", "", 0, "")));
+                    user_folder = root.join(folder_name(&folder_template, &NamingContext { user: &display_name, user_id: &uid, post_datetime: "", post_date: "", post_id: "", post_bid: "", media_index: 0, media_id: "" }));
                     fs::create_dir_all(&user_folder).map_err(|e| format!("无法创建用户目录：{e}"))?;
                 }
-                let mut media = extract_media(&card, media_filter);
-                for (url, kind, ext) in media.drain(..) {
-                    wait_download_resume(&task_control, &mut _execution_guard, &execution_gate).await?;
-                    total += 1;
-                    let filename = replace_template(&file_template, &display_name, &post_time, &post_id, total, &ext);
-                    let target = user_folder.join(filename);
-                    if target.exists() {
-                        skipped += 1;
-                        continue;
-                    }
-                    let media_id = url::Url::parse(&url).ok().and_then(|parsed| parsed.path_segments().and_then(|segments| segments.filter(|part| !part.is_empty()).last().map(str::to_string))).unwrap_or_default();
-                    let _ = app.emit("download-progress", DownloadProgress {
-                        task_id, user: display_name.clone(), completed: downloaded + skipped + failed, total: 0,
-                        media_id: media_id.clone(), phase: "downloading".into(), percent: 0,
-                        detail: if media_id.is_empty() { "正在下载媒体".into() } else { format!("正在下载 媒体文件 {media_id}") },
-                    });
-                    let result = client.get(&url).header(REFERER, "https://m.weibo.cn/")
-                        .header(USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1")
-                        .send().await;
-                    match result {
-                        Ok(response) if response.status().is_success() => {
-                            if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|e| format!("创建媒体目录失败：{e}"))?; }
-                            let total_bytes = response.content_length().unwrap_or(0);
-                            let mut output = match fs::File::create(&target) {
-                                Ok(file) => file,
-                                Err(error) => {
-                                    failed += 1;
-                                    let _ = write_log(&app, "ERROR", "download", &format!("创建媒体文件失败：{error}"));
+                let post_bid = post.get("bid").and_then(Value::as_str).unwrap_or("").to_string();
+                let media_units = extract_media_units(&card);
+                for (unit_index, unit) in media_units.iter().enumerate() {
+                    if !unit_is_included(unit.kind, media_filter) { continue; }
+                    let kind = media_kind_label(unit.kind);
+                    let media_id = unit.id.as_str();
+                    for file in &unit.files {
+                        if !file_is_included(file.role, &live_photo_mode, download_video_cover) { continue; }
+                        wait_download_resume(&task_control, &mut _execution_guard, &execution_gate).await?;
+                        let naming = NamingContext { user: &display_name, user_id: &uid, post_datetime: &post_time, post_date: &post_date, post_id: &post_id, post_bid: &post_bid, media_index: unit_index + 1, media_id: &unit.id };
+                        let filename = media_filename(&file_template, &naming, &file.ext);
+                        let target = user_folder.join(&filename);
+                        let role = file.role.as_str();
+                        // 判重按文件：账号 id + 媒体 id + 文件角色；媒体 id 为空时既不判重也不写记录。
+                        // 强制重新下载时跳过记录与同名文件检查，直接下载并覆盖。
+                        if !force {
+                            if download_record_enabled {
+                                let file_recorded = if !media_id.is_empty() {
+                                    match record_db.as_ref() {
+                                        Some(db) => download_record::record_exists(db, &uid, media_id, role)?,
+                                        None => false,
+                                    }
+                                } else { false };
+                                if !media_id.is_empty() && (file_recorded || (check_target_file && target.exists())) {
+                                    skipped += 1;
                                     continue;
                                 }
-                            };
-                            // 按单个媒体文件统计进度：每个文件从 0% 走到 100%，下一个文件重新开始。
-                            let mut written: u64 = 0;
-                            let mut last_emit = Instant::now();
-                            let mut failure: Option<String> = None;
-                            let mut stream = response.bytes_stream();
-                            while let Some(chunk) = stream.next().await {
-                                match chunk {
-                                    Ok(bytes) if !bytes.is_empty() => {
-                                        if let Err(error) = output.write_all(&bytes) {
-                                            failure = Some(format!("保存媒体文件失败：{error}"));
-                                            break;
-                                        }
-                                        written += bytes.len() as u64;
-                                        let percent = if total_bytes > 0 {
-                                            (written.saturating_mul(100) / total_bytes).min(99) as u8
-                                        } else {
-                                            0
-                                        };
-                                        if last_emit.elapsed() >= Duration::from_millis(120) {
-                                            last_emit = Instant::now();
-                                            let _ = app.emit("download-progress", DownloadProgress {
-                                                task_id, user: display_name.clone(), completed: downloaded + skipped + failed, total: 0,
-                                                media_id: media_id.clone(), phase: "downloading".into(), percent,
-                                                detail: format!("正在下载 单个文件 {percent}%"),
-                                            });
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(error) => {
-                                        failure = Some(format!("媒体请求失败：{error}"));
-                                        break;
-                                    }
+                            } else if target.exists() {
+                                skipped += 1;
+                                continue;
+                            }
+                        }
+                        // 强制重新下载写文件前先删除旧记录：下载失败或被强杀就保持无记录，下次普通开始可自然重下。
+                        if force && download_record_enabled && !media_id.is_empty() {
+                            if let Some(db) = record_db.as_mut() {
+                                if let Err(error) = download_record::delete_record(db, &uid, media_id, role) {
+                                    let _ = write_log(&app, "WARN", "download", &format!("清除下载记录失败：{error}"));
                                 }
                             }
-                            drop(output);
-                            if let Some(message) = failure {
-                                let _ = fs::remove_file(&target);
-                                failed += 1;
-                                let _ = write_log(&app, "WARN", "download", &format!("{message}，类型 {kind}"));
-                                continue;
-                            }
-                            if written == 0 {
-                                let _ = fs::remove_file(&target);
-                                failed += 1;
-                                continue;
-                            }
-                            downloaded += 1;
-                            if modify_file_time {
-                                let post_time_value = post.get("created_at").and_then(Value::as_str).and_then(|raw| DateTime::parse_from_str(raw, "%a %b %d %H:%M:%S %z %Y").ok());
-                                if let Some(timestamp) = post_time_value {
-                                    match apply_file_times(&target, &timestamp) {
-                                        Ok(message) => { let _ = write_log(&app, "INFO", "download", &format!("微博文件时间处理结果：{message}")); }
-                                        Err(error) => { let _ = write_log(&app, "WARN", "download", &format!("设置微博文件时间失败，保留系统支持的默认值：{error}")); }
+                        }
+                        let progress_id = url::Url::parse(&file.url).ok().and_then(|parsed| parsed.path_segments().and_then(|segments| segments.filter(|part| !part.is_empty()).last().map(str::to_string))).unwrap_or_default();
+                    let _ = app.emit("download-progress", DownloadProgress {
+                        task_id, user: display_name.clone(), completed: downloaded + skipped + failed, total: 0,
+                        media_id: progress_id.clone(), phase: "downloading".into(), percent: 0,
+                        detail: if progress_id.is_empty() { "正在下载媒体".into() } else { format!("正在下载 媒体文件 {progress_id}") },
+                    });
+                    let mut file_downloaded = false;
+                    for attempt in 1..=4usize {
+                        let request = client.get(&file.url).header(REFERER, "https://m.weibo.cn/")
+                            .header(USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1")
+                            .send().await;
+                        let failure: Option<String> = match request {
+                            Ok(response) if response.status().is_success() => {
+                                let mut failure: Option<String> = None;
+                                if let Some(parent) = target.parent() {
+                                    if let Err(error) = fs::create_dir_all(parent) {
+                                        failure = Some(format!("创建媒体目录失败：{error}"));
                                     }
+                                }
+                                if failure.is_none() {
+                                    match fs::File::create(&target) {
+                                        Ok(mut output) => {
+                                            let total_bytes = response.content_length().unwrap_or(0);
+                                            // 按单个媒体文件统计进度：每个文件从 0% 走到 100%，下一个文件重新开始。
+                                            let mut written: u64 = 0;
+                                            let mut last_emit = Instant::now();
+                                            let mut stream = response.bytes_stream();
+                                            while let Some(chunk) = stream.next().await {
+                                                match chunk {
+                                                    Ok(bytes) if !bytes.is_empty() => {
+                                                        if let Err(error) = output.write_all(&bytes) {
+                                                            failure = Some(format!("保存媒体文件失败：{error}"));
+                                                            break;
+                                                        }
+                                                        written += bytes.len() as u64;
+                                                        let percent = if total_bytes > 0 {
+                                                            (written.saturating_mul(100) / total_bytes).min(99) as u8
+                                                        } else {
+                                                            0
+                                                        };
+                                                        if last_emit.elapsed() >= Duration::from_millis(120) {
+                                                            last_emit = Instant::now();
+                                                            let _ = app.emit("download-progress", DownloadProgress {
+                                                                task_id, user: display_name.clone(), completed: downloaded + skipped + failed, total: 0,
+                                                                media_id: progress_id.clone(), phase: "downloading".into(), percent,
+                                                                detail: format!("正在下载 单个文件 {percent}%"),
+                                                            });
+                                                        }
+                                                    }
+                                                    Ok(_) => {}
+                                                    Err(error) => {
+                                                        failure = Some(format!("媒体请求失败：{error}"));
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            drop(output);
+                                            if failure.is_none() && written == 0 {
+                                                failure = Some("媒体文件内容为空".into());
+                                            }
+                                        }
+                                        Err(error) => failure = Some(format!("创建媒体文件失败：{error}")),
+                                    }
+                                }
+                                failure
+                            }
+                            Ok(response) => Some(format!("媒体下载失败，HTTP {}，类型 {kind}", response.status())),
+                            Err(error) => Some(format!("媒体请求失败：{error}，类型 {kind}")),
+                        };
+                        match failure {
+                            None => { file_downloaded = true; break; }
+                            Some(message) => {
+                                let _ = fs::remove_file(&target);
+                                if attempt <= 3 {
+                                    let wait_ms: u64 = match attempt { 1 => 1000, 2 => 2000, _ => 4000 };
+                                    let _ = write_log(&app, "WARN", "download", &format!("媒体下载失败（第 {attempt} 次，类型 {kind}）：{message}；{} 秒后进行第 {} 次尝试", wait_ms / 1000, attempt + 1));
+                                    wait_download_retry(&task_control, &mut _execution_guard, &execution_gate, wait_ms).await?;
                                 } else {
-                                    let _ = write_log(&app, "WARN", "download", "微博接口未返回可解析的完整发布时间，文件时间保留系统时间");
+                                    let _ = write_log(&app, "WARN", "download", &format!("媒体下载失败（第 {attempt} 次，类型 {kind}）：{message}；已重试 3 次，跳过该文件"));
+                                    failed += 1;
                                 }
                             }
                         }
-                        Ok(response) => {
-                            failed += 1;
-                            let _ = write_log(&app, "WARN", "download", &format!("媒体下载失败，HTTP {}，类型 {kind}", response.status()));
+                    }
+                    if file_downloaded {
+                        downloaded += 1;
+                        // 确认写盘成功后写入记录；空媒体 id 无法作为主键，跳过记录。
+                        if download_record_enabled && !media_id.is_empty() {
+                            if let Some(db) = record_db.as_mut() {
+                                if let Err(error) = download_record::insert_record(db, &uid, account_name, media_id, role, &post_id, &filename) {
+                                    let _ = write_log(&app, "WARN", "download", &format!("写入下载记录失败：{error}"));
+                                }
+                            }
                         }
-                        Err(error) => {
-                            failed += 1;
-                            let _ = write_log(&app, "WARN", "download", &format!("媒体请求失败：{error}"));
+                        if modify_file_time {
+                            let post_time_value = post.get("created_at").and_then(Value::as_str).and_then(|raw| DateTime::parse_from_str(raw, "%a %b %d %H:%M:%S %z %Y").ok());
+                            if let Some(timestamp) = post_time_value {
+                                match apply_file_times(&target, &timestamp) {
+                                    Ok(message) => { let _ = write_log(&app, "INFO", "download", &format!("微博文件时间处理结果：{message}")); }
+                                    Err(error) => { let _ = write_log(&app, "WARN", "download", &format!("设置微博文件时间失败，保留系统支持的默认值：{error}")); }
+                                }
+                            } else {
+                                let _ = write_log(&app, "WARN", "download", "微博接口未返回可解析的完整发布时间，文件时间保留系统时间");
+                            }
                         }
                     }
                     let _ = app.emit("download-progress", DownloadProgress {
                         task_id, user: display_name.clone(), completed: downloaded + skipped + failed, total: 0,
-                        media_id, phase: "completed".into(), percent: 100,
+                        media_id: progress_id, phase: "completed".into(), percent: 100,
                         detail: format!("已下载 {downloaded}，跳过 {skipped}，失败 {failed}"),
                     });
+                    }
                 }
                 posts_this_page += 1;
             }

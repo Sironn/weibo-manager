@@ -6,9 +6,9 @@ import { listen } from "@tauri-apps/api/event";
 import { initializeLogger, log, updateLoggerEnabled } from "./lib/logger";
 import {
   Activity, Archive, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleHelp, Copy,
-  CloudDownload, Eye, EyeOff, FileImage, FolderOpen, Gauge, Home, Image, ListTodo,
+  CloudDownload, Download, Eye, EyeOff, FileImage, FolderOpen, Gauge, Home, Image, ListTodo,
   LockKeyhole, MessageSquare, Moon, MoreHorizontal, Play, Plus, RefreshCw, Search, Settings2,
-  ShieldCheck, Sun, ThumbsDown, Trash2, UserMinus, Users, Video, X,
+  ShieldCheck, Sun, ThumbsDown, Trash2, Upload, UserMinus, Users, Video, X,
 } from "lucide-react";
 import {
   buildFilename, buildFolderName, defaultFilenameSettings, filenameVariables,
@@ -20,7 +20,8 @@ type TaskState = "未开始" | "排队中" | "执行中" | "暂停中" | "已暂
 type DeletePostResult = { postId: string; state: string; detail: string };
 type DownloadSummary = { user: string; downloaded: number; skipped: number; failed: number; detail: string };
 type DownloadUserDetail = { input: string; uid: string; screenName: string | null };
-type DownloadTaskConfig = { users: string[]; userDetails: DownloadUserDetail[]; downloadDir: string; dateFrom: string; dateTo: string; mediaType: string; fileTemplate: string; folderTemplate: string; modifyFileTime: boolean };
+type DownloadTaskConfig = { users: string[]; userDetails: DownloadUserDetail[]; downloadDir: string; dateFrom: string; dateTo: string; mediaType: string; fileTemplate: string; folderTemplate: string; modifyFileTime: boolean; livePhotoMode: "both" | "image" | "video"; downloadVideoCover: boolean; downloadRecordEnabled?: boolean; downloadRecordMode?: "database" | "both" };
+type DownloadRecordItem = { accountId: string; accountName: string; mediaId: string; role: string; postId: string; fileName: string };
 type Task = { id: number; title: string; kind: "下载" | "删除" | "取消赞" | "评论" | "取关"; state: TaskState; progress: number; detail: string; createdAt?: string; postIds?: string[]; dateFrom?: string; dateTo?: string; keyword?: string; postType?: string; deletedOnly?: boolean; relation?: string; groupNames?: string[]; results?: DeletePostResult[]; downloadConfig?: DownloadTaskConfig; downloadResults?: DownloadSummary[] };
 type WeiboPost = { id: string; date: string; createdAt: string; kind: string; text: string; media: string; originDeleted?: boolean };
 type LikePost = { id: string; date: string; createdAt: string; text: string; media: string; author: string; deleted: boolean };
@@ -55,6 +56,9 @@ function extractWeiboUid(input: string): string {
     const queryUid = parsed.searchParams.get("uid") || parsed.searchParams.get("id");
     return pathUid || (queryUid && /^\d+$/.test(queryUid) ? queryUid : "");
   } catch { return ""; }
+}
+function recordKey(item: DownloadRecordItem): string {
+  return `${item.accountId}\u0000${item.mediaId}\u0000${item.role}`;
 }
 function isValidDateFilter(value: string): boolean {
   if (!value) return true;
@@ -202,6 +206,20 @@ function App() {
   const [downloadDateResetToken, setDownloadDateResetToken] = useState(0);
   const [downloadMediaType, setDownloadMediaType] = useState("all");
   const [modifyDownloadFileTime, setModifyDownloadFileTime] = useState(true);
+  const [livePhotoMode, setLivePhotoMode] = useState<"both" | "image" | "video">("both");
+  const [downloadVideoCover, setDownloadVideoCover] = useState(false);
+  // 下载记录开关与记录模式只存全局默认值，创建任务时写入任务配置。
+  const [downloadRecordEnabled, setDownloadRecordEnabled] = useState(true);
+  const [downloadRecordMode, setDownloadRecordMode] = useState<"database" | "both">("database");
+  const [showRecordSearch, setShowRecordSearch] = useState(false);
+  const [recordSearchQuery, setRecordSearchQuery] = useState("");
+  const [recordResults, setRecordResults] = useState<DownloadRecordItem[]>([]);
+  const [recordChecks, setRecordChecks] = useState<Record<string, boolean>>({});
+  const [recordSearched, setRecordSearched] = useState(false);
+  const [recordSearchBusy, setRecordSearchBusy] = useState(false);
+  const [recordActionBusy, setRecordActionBusy] = useState(false);
+  const [recordTransferBusy, setRecordTransferBusy] = useState(false);
+  const [recordError, setRecordError] = useState("");
   const [appliedDownloadDateFrom, setAppliedDownloadDateFrom] = useState("");
   const [appliedDownloadDateTo, setAppliedDownloadDateTo] = useState("");
   const [appliedDownloadMediaType, setAppliedDownloadMediaType] = useState("all");
@@ -215,6 +233,7 @@ function App() {
   const downloadWorkerIds = useRef<Set<number>>(new Set());
   const pausedDeleteIds = useRef<Set<number>>(new Set());
   const pausedDownloadIds = useRef<Set<number>>(new Set());
+  const queuedDownloadIds = useRef<number[]>([]);
   const tasksRef = useRef<Task[]>([]);
   tasksRef.current = tasks;
   const scheduleWaitingDownloadRef = useRef<() => void>(() => {});
@@ -248,12 +267,13 @@ function App() {
   }, [followUsers, appliedFollowKeyword]);
   const selectedFollowCount = followUsers.filter(user => followUserChecks[user.id]).length;
   // 预览值模拟真实下载时可从用户资料、微博元数据和媒体响应中读取的字段。
-  const previewValues = { USER_SCREEN_NAME: "travel_diary", POST_TIME: "2024-08-18 14:30:00", POST_ID: "5078219042", MEDIA_INDEX: "01", EXT: ".jpg" };
-  const previewFilename = buildFilename(filenameSettings.fileTemplate, previewValues);
+  const previewValues = { USER_SCREEN_NAME: "travel_diary", USER_ID: "7862547074", POST_DATETIME: "2024-08-18 14:30:00", POST_DATE: "2024-08-18", POST_ID: "5078219042", POST_BID: "RsVVKcIKO", MEDIA_INDEX: "1", MEDIA_ID: "008A6rFogy1ijdthorgaaj30mi0u0ac8" };
+  const previewFilename = buildFilename(filenameSettings.fileTemplate, previewValues, "jpg");
   const previewFoldername = buildFolderName(filenameSettings.folderTemplate, previewValues);
   const selectedCount = posts.filter(post => postChecks[post.id]).length;
   const selectedLikeCount = likePosts.filter(post => likePostChecks[post.id]).length;
   const selectedCommentCount = commentPosts.filter(post => commentPostChecks[post.id]).length;
+  const recordSelectedCount = recordResults.filter(item => recordChecks[recordKey(item)]).length;
   const selectableTaskIds = tasks.map(task => task.id);
   const selectedTaskCount = selectedTaskIds.filter(id => selectableTaskIds.includes(id)).length;
   const notify = (message: string) => { setToast(message); window.setTimeout(() => setToast(""), 2600); };
@@ -418,8 +438,12 @@ function App() {
     }).catch(reason => notify(`读取下载目录配置失败：${String(reason)}`));
   }, []);
 
-  const refreshDeleteTasks = async (showSuccess = false) => {
+  const refreshDeleteTasks = async (showSuccess = false, correctStale = false) => {
     try {
+      if (correctStale) {
+        try { await invoke("normalize_unfinished_tasks"); }
+        catch (reason) { log("error", "download", `启动时纠正未完成任务状态失败：${String(reason)}`); }
+      }
       const [savedDeletes, savedUnlikes, savedComments, savedFollows, savedDownloads] = await Promise.all([
         invoke<PersistedDeleteTask[]>("get_delete_tasks"),
         invoke<PersistedUnlikeTask[]>("get_unlike_tasks"),
@@ -429,12 +453,22 @@ function App() {
       ]);
       const deleteTasks: Task[] = savedDeletes.map(task => ({ id: task.id, title: task.title, kind: "删除", state: task.state, progress: task.progress, detail: task.detail, createdAt: task.createdAt, postIds: task.postIds, dateFrom: task.dateFrom, dateTo: task.dateTo, keyword: task.keyword, postType: task.postType, results: task.results }));
       const unlikeTasks: Task[] = savedUnlikes.map(task => ({ id: task.id, title: task.title, kind: "取消赞", state: task.state, progress: task.progress, detail: task.detail, createdAt: task.createdAt, postIds: task.postIds, dateFrom: task.dateFrom, dateTo: task.dateTo, deletedOnly: task.deletedOnly, results: task.results }));
-      const downloadTasks: Task[] = savedDownloads.map(task => ({ ...task, kind: "下载", downloadConfig: task.downloadConfig, downloadResults: task.downloadResults ?? [] }));
+      // 启动加载时纠正上次异常退出残留的状态：未完成任务统一改为已暂停，不自动继续执行。
+      const staleDownloads: PersistedDownloadTask[] = [];
+      const downloadTasks: Task[] = savedDownloads.map(task => {
+        let nextTask: PersistedDownloadTask = task;
+        if (correctStale && (task.state === "执行中" || task.state === "暂停中" || task.state === "排队中")) nextTask = { ...task, state: "已暂停", detail: "已暂停，点击开始后继续下载" };
+        if (nextTask !== task) staleDownloads.push(nextTask);
+        return { ...nextTask, kind: "下载", downloadConfig: nextTask.downloadConfig, downloadResults: nextTask.downloadResults ?? [] };
+      });
       const commentTasks: Task[] = savedComments.map(task => ({ id: task.id, title: task.title, kind: "评论", state: task.state, progress: task.progress, detail: task.detail, createdAt: task.createdAt, postIds: task.postIds, dateFrom: task.dateFrom, dateTo: task.dateTo, keyword: task.keyword, results: task.results }));
       const followTasks: Task[] = savedFollows.map(task => ({ id: task.id, title: task.title, kind: "取关", state: task.state, progress: task.progress, detail: task.detail, createdAt: task.createdAt, postIds: task.postIds, relation: task.relation, groupNames: task.groupNames, keyword: task.keyword, results: task.results }));
       const all = [...downloadTasks, ...deleteTasks, ...unlikeTasks, ...commentTasks, ...followTasks].sort((a,b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
       setTasks(all);
       setSelectedTaskIds(current => current.filter(id => all.some(task => task.id === id)));
+      for (const task of staleDownloads) {
+        try { await invoke("save_download_task", { task }); } catch (reason) { log("error", "download", `保存中断任务状态失败：${String(reason)}`); }
+      }
       if (showSuccess) notify("刷新成功");
     } catch (reason) { notify(`读取任务失败：${String(reason)}`); }
   };
@@ -956,7 +990,7 @@ function App() {
       setRequestMaxDelay(String(saved.maxMs));
     } catch (reason) { notify(`保存请求间隔失败：${String(reason)}`); }
   };
-  useEffect(() => { void refreshDeleteTasks(); }, []);
+  useEffect(() => { void refreshDeleteTasks(false, true); }, []);
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let disposed = false;
@@ -1207,9 +1241,14 @@ function App() {
     return () => { disposed = true; unlisten?.(); };
   }, []);
   useEffect(() => {
-    void invoke<{ theme: ThemePreference; filenameSettings: FilenameSettings }>("get_app_settings").then(settings => {
+    void invoke<{ theme: ThemePreference; filenameSettings: FilenameSettings; modifyFileTime?: boolean; livePhotoMode?: "both" | "image" | "video"; downloadVideoCover?: boolean; downloadRecordEnabled?: boolean; downloadRecordMode?: "database" | "both" }>("get_app_settings").then(settings => {
       setTheme(settings.theme);
       setFilenameSettings(settings.filenameSettings ?? defaultFilenameSettings);
+      setModifyDownloadFileTime(settings.modifyFileTime ?? true);
+      setLivePhotoMode(settings.livePhotoMode ?? "both");
+      setDownloadVideoCover(settings.downloadVideoCover ?? false);
+      setDownloadRecordEnabled(settings.downloadRecordEnabled ?? true);
+      setDownloadRecordMode(settings.downloadRecordMode ?? "database");
     }).catch(reason => notify("读取应用设置失败：" + String(reason)));
     void invoke<RequestIntervalConfig>("get_request_interval").then(config => {
       setRequestIntervalMode(config.mode);
@@ -1282,6 +1321,7 @@ function App() {
       const downloadIds = ids.filter(id => tasks.some(task => task.id === id && task.kind === "下载"));
       const removedDownloadIds = downloadIds.length ? await invoke<number[]>("remove_download_tasks", { taskIds: downloadIds }) : [];
       const removedIds = [...removedDownloadIds, ...removedDeleteIds, ...removedUnlikeIds, ...removedCommentIds, ...removedFollowIds];
+      queuedDownloadIds.current = queuedDownloadIds.current.filter(id => !removedIds.includes(id));
       setTasks(current => current.filter(task => !removedIds.includes(task.id)));
       setSelectedTaskIds([]);
       setShowDeleteTasksConfirm(false);
@@ -1351,6 +1391,10 @@ function App() {
       dateTo: downloadDateTo,
       mediaType: downloadMediaType,
       modifyFileTime: modifyDownloadFileTime,
+      livePhotoMode,
+      downloadVideoCover,
+      downloadRecordEnabled,
+      downloadRecordMode,
       fileTemplate: filenameSettings.fileTemplate,
       folderTemplate: filenameSettings.folderTemplate,
     };
@@ -1369,7 +1413,7 @@ function App() {
       const title = names.length === 1 ? names[0] : `${names.slice(0, 2).join("、")}...等${names.length}个用户`;
       const saved = await invoke<PersistedDownloadTask>("create_download_task", {
         users: config.users, title, downloadDir: config.downloadDir, dateFrom: config.dateFrom, dateTo: config.dateTo,
-        mediaType: config.mediaType, modifyFileTime: config.modifyFileTime, fileTemplate: config.fileTemplate, folderTemplate: config.folderTemplate, userDetails: config.userDetails,
+        mediaType: config.mediaType, modifyFileTime: config.modifyFileTime, livePhotoMode: config.livePhotoMode, downloadVideoCover: config.downloadVideoCover, downloadRecordEnabled: config.downloadRecordEnabled ?? true, downloadRecordMode: config.downloadRecordMode ?? "database", fileTemplate: config.fileTemplate, folderTemplate: config.folderTemplate, userDetails: config.userDetails,
       });
       const task: Task = { ...saved, kind: "下载", downloadConfig: saved.downloadConfig };
       setTasks(current => [task, ...current.filter(item => item.id !== task.id)]);
@@ -1381,11 +1425,12 @@ function App() {
       notify("下载任务已保存，请在任务中心启动。");
     } catch (reason) { notify(`创建下载任务失败：${String(reason)}`); }
   };
-  const executeDownloadTask = async (task: Task) => {
+  const executeDownloadTask = async (task: Task, options?: { force?: boolean }) => {
     if (task.kind !== "下载" || !task.downloadConfig || activeDownloadIds.current.has(task.id)) return;
     const limit = 1;
     if (activeDeleteTaskId.current !== null || queuedDeleteTaskIds.current.length > 0 || activeDownloadIds.current.size >= limit) {
       const waitingTask = { ...task, state: "排队中" as TaskState, detail: "等待下载并发名额" };
+      if (!queuedDownloadIds.current.includes(task.id)) queuedDownloadIds.current.push(task.id);
       setTasks(current => current.map(item => item.id === task.id ? waitingTask : item));
       try { await invoke("save_download_task", { task: waitingTask }); } catch (reason) { log("error", "download", `保存等待任务状态失败：${String(reason)}`); }
       return;
@@ -1425,7 +1470,7 @@ function App() {
     log("info", "download", `任务 ${task.id} 开始执行，目标用户数：${task.downloadConfig.users.length}`);
     try {
       downloadWorkerIds.current.add(task.id);
-      const results = await invoke<Array<{ user: string; downloaded: number; skipped: number; failed: number; detail: string }>>("download_media", { ...task.downloadConfig, taskId: task.id });
+      const results = await invoke<Array<{ user: string; downloaded: number; skipped: number; failed: number; detail: string }>>("download_media", { ...task.downloadConfig, livePhotoMode: task.downloadConfig.livePhotoMode ?? "both", downloadVideoCover: task.downloadConfig.downloadVideoCover ?? false, downloadRecordEnabled: task.downloadConfig.downloadRecordEnabled ?? true, downloadRecordMode: task.downloadConfig.downloadRecordMode ?? "database", force: options?.force ?? false, taskId: task.id });
       const downloaded = results.reduce((sum, item) => sum + item.downloaded, 0);
       const skipped = results.reduce((sum, item) => sum + item.skipped, 0);
       const failed = results.reduce((sum, item) => sum + item.failed, 0);
@@ -1492,8 +1537,17 @@ function App() {
     }
     const limit = 1;
     while (activeDownloadIds.current.size < limit) {
-      const next = tasksRef.current.find(item => item.kind === "下载" && item.state === "排队中" && item.downloadConfig && !activeDownloadIds.current.has(item.id));
+      let next: Task | undefined;
+      while (queuedDownloadIds.current.length > 0) {
+        const id = queuedDownloadIds.current.shift()!;
+        const candidate = tasksRef.current.find(item => item.id === id && item.kind === "下载" && item.state === "排队中" && item.downloadConfig && !activeDownloadIds.current.has(item.id));
+        if (candidate) { next = candidate; break; }
+      }
+      if (!next) {
+        next = tasksRef.current.find(item => item.kind === "下载" && item.state === "排队中" && item.downloadConfig && !activeDownloadIds.current.has(item.id));
+      }
       if (!next) break;
+      queuedDownloadIds.current = queuedDownloadIds.current.filter(id => id !== next!.id);
       if (pausedDownloadIds.current.has(next.id)) void resumeDownloadTask(next); else void executeDownloadTask(next);
     }
   };
@@ -1540,6 +1594,7 @@ function App() {
   };
   const pauseDownloadTask = async (task: Task) => {
     const wasWorkerStarted = downloadWorkerIds.current.has(task.id);
+    queuedDownloadIds.current = queuedDownloadIds.current.filter(id => id !== task.id);
     pausedDownloadIds.current.add(task.id);
     const pausingTask = { ...task, state: "暂停中" as TaskState, detail: "正在停止后台下载工作" };
     setTasks(current => current.map(item => item.id === task.id ? pausingTask : item));
@@ -1562,11 +1617,13 @@ function App() {
   const resumeDownloadTask = async (task: Task) => {
     if (activeDeleteTaskId.current !== null || queuedDeleteTaskIds.current.length > 0 || (!activeDownloadIds.current.has(task.id) && activeDownloadIds.current.size >= 1)) {
       const waitingTask = { ...task, state: "排队中" as TaskState, detail: "等待全局任务名额" };
+      if (!queuedDownloadIds.current.includes(task.id)) queuedDownloadIds.current.push(task.id);
       setTasks(current => current.map(item => item.id === task.id ? waitingTask : item));
       try { await invoke("save_download_task", { task: waitingTask }); } catch { /* 保持排队状态 */ }
       if (queuedDeleteTaskIds.current.length > 0 && activeDownloadIds.current.size === 0) scheduleWaitingDeleteRef.current();
       return;
     }
+    queuedDownloadIds.current = queuedDownloadIds.current.filter(id => id !== task.id);
     pausedDownloadIds.current.delete(task.id);
     if (suspendedDownloadIds.current.has(task.id)) {
       activeDownloadIds.current.add(task.id);
@@ -1593,6 +1650,61 @@ function App() {
     setFilenameSettings(next);
     void invoke("save_app_setting", { key: "filenameSettings", value: next })
       .catch(reason => notify("保存命名模板失败：" + String(reason)));
+  };
+  const searchDownloadRecords = async () => {
+    setRecordSearchBusy(true);
+    setRecordError("");
+    try {
+      const items = await invoke<DownloadRecordItem[]>("search_download_records", {
+        query: recordSearchQuery.trim(),
+      });
+      setRecordResults(items);
+      setRecordChecks({});
+      setRecordSearched(true);
+    } catch (reason) {
+      setRecordError(`搜索下载记录失败：${String(reason)}`);
+    } finally { setRecordSearchBusy(false); }
+  };
+  // 删除只移除记录，不动磁盘文件。
+  const deleteDownloadRecords = async (items: DownloadRecordItem[]) => {
+    if (!items.length || recordActionBusy) return;
+    setRecordActionBusy(true);
+    try {
+      await invoke("delete_download_records", { records: items.map(item => ({ accountId: item.accountId, mediaId: item.mediaId, role: item.role })) });
+      const removed = new Set(items.map(recordKey));
+      setRecordResults(current => current.filter(item => !removed.has(recordKey(item))));
+      setRecordChecks(current => {
+        const next = { ...current };
+        removed.forEach(key => delete next[key]);
+        return next;
+      });
+      notify(`已删除 ${items.length} 条下载记录，磁盘文件未改动。`);
+    } catch (reason) {
+      notify(`删除下载记录失败：${String(reason)}`);
+    } finally { setRecordActionBusy(false); }
+  };
+  const exportDownloadRecords = async () => {
+    if (recordTransferBusy) return;
+    setRecordTransferBusy(true);
+    try {
+      const result = await invoke<{ count: number } | null>("export_download_records");
+      if (result) notify(`已导出 ${result.count} 条下载记录。`);
+    } catch (reason) {
+      notify(`导出下载记录失败：${String(reason)}`);
+    } finally { setRecordTransferBusy(false); }
+  };
+  const importDownloadRecords = async () => {
+    if (recordTransferBusy) return;
+    setRecordTransferBusy(true);
+    try {
+      const result = await invoke<{ added: number; updated: number; ignored: number } | null>("import_download_records");
+      if (result) {
+        const ignored = result.ignored > 0 ? `，忽略无效 ${result.ignored} 条` : "";
+        notify(`导入完成：新增 ${result.added} 条，更新 ${result.updated} 条${ignored}。`);
+      }
+    } catch (reason) {
+      notify(`导入下载记录失败：${String(reason)}`);
+    } finally { setRecordTransferBusy(false); }
   };
   const renderPage = () => {
     if (page === "dashboard") return <Dashboard tasks={tasks} go={setPage} />;
@@ -1743,7 +1855,7 @@ function App() {
         <div className="panel-title"><div><strong>目标用户队列</strong><span>支持添加多个用户并排队，日期留空表示不限时间。</span></div><span className="tag blue">{users.length} 个用户</span></div>
         <div className="add-user-row"><div className="input-icon"><Users size={16}/><input placeholder="微博主页链接或用户标识" value={newUser} onChange={e => setNewUser(e.target.value)} onKeyDown={e => { if (e.key === "Enter" && newUser.trim()) void addDownloadUser(); }} /></div><button className="button secondary" onClick={() => void addDownloadUser()} disabled={!newUser.trim()}><Plus size={15}/> 添加用户</button></div>
         <div className="user-list">{users.map((user, i) => <div className="user-row" key={user + i}><div className="avatar">{user.slice(0, 1).toUpperCase()}</div><div className="user-info"><strong>{userLabels[user] ? `${userLabels[user]} UID: ${extractWeiboUid(user) || "待识别"}` : `用户名 UID: ${extractWeiboUid(user) || "待识别"}`}</strong><span>待采集 · {extractWeiboUid(user) ? "UID 已识别" : "请确认输入的是 UID 或微博主页链接"}</span></div><span className="tag neutral">队列 {i + 1}</span><button className="icon-button" aria-label="移除用户" onClick={() => setUsers(u => u.filter((_, index) => index !== i))}><X size={16}/></button></div>)}</div>
-        <div className="download-form-grid"><Field className="field-date" label="开始日期"><DateSegmentInput key={downloadDateResetToken} ariaLabel="开始日期" value={downloadDateFrom} onChange={setDownloadDateFrom} /></Field><Field className="field-date" label="结束日期"><DateSegmentInput key={downloadDateResetToken + 1000} ariaLabel="结束日期" value={downloadDateTo} onChange={setDownloadDateTo} /></Field><Field className="field-media" label="媒体类型"><select value={downloadMediaType} onChange={e => setDownloadMediaType(e.target.value)}><option value="all">图片、视频、LivePhoto</option><option value="images">仅图片</option><option value="videos">仅视频</option><option value="livephoto">仅 LivePhoto</option></select></Field><Field className="field-path" label="下载目录"><div className="input-with-button"><span className="path-input-tooltip icon-tooltip" data-tooltip={downloadPath}><input value={downloadPath} onChange={e => setDownloadPath(e.target.value)} onBlur={() => void persistDownloadPath(downloadPath)} /></span><button className="icon-button icon-tooltip" data-tooltip="选择下载目录" onClick={() => void invoke<string | null>("select_download_directory", { initialDir: downloadPath }).then(path => { if (path) { setDownloadPath(path); void persistDownloadPath(path); } }).catch(reason => notify(`选择下载目录失败：${String(reason)}`))} aria-label="选择下载目录"><FolderOpen size={16}/></button></div></Field><div className="field-switch"><span>修改创建日期</span><label className="switch-control" aria-label="修改创建日期"><input type="checkbox" checked={modifyDownloadFileTime} onChange={e => setModifyDownloadFileTime(e.target.checked)}/><span className="switch-track"><span className="switch-thumb"/></span></label></div></div>
+        <div className="download-form-grid"><Field className="field-date" label="开始日期"><DateSegmentInput key={downloadDateResetToken} ariaLabel="开始日期" value={downloadDateFrom} onChange={setDownloadDateFrom} /></Field><Field className="field-date" label="结束日期"><DateSegmentInput key={downloadDateResetToken + 1000} ariaLabel="结束日期" value={downloadDateTo} onChange={setDownloadDateTo} /></Field><Field className="field-media" label="媒体类型"><select value={downloadMediaType} onChange={e => setDownloadMediaType(e.target.value)}><option value="all">图片、视频、LivePhoto</option><option value="images">仅图片</option><option value="videos">仅视频</option><option value="livephoto">仅 LivePhoto</option></select></Field><Field className="field-path" label="下载目录"><div className="input-with-button"><span className="path-input-tooltip icon-tooltip" data-tooltip={downloadPath}><input value={downloadPath} onChange={e => setDownloadPath(e.target.value)} onBlur={() => void persistDownloadPath(downloadPath)} /></span><button className="icon-button icon-tooltip" data-tooltip="选择下载目录" onClick={() => void invoke<string | null>("select_download_directory", { initialDir: downloadPath }).then(path => { if (path) { setDownloadPath(path); void persistDownloadPath(path); } }).catch(reason => notify(`选择下载目录失败：${String(reason)}`))} aria-label="选择下载目录"><FolderOpen size={16}/></button></div></Field></div>
         <div className="filter-foot download-filter-foot"><FilterSummary items={[["开始日期", downloadDateFrom || "不限"], ["结束日期", downloadDateTo || "不限"], ["媒体类型", downloadMediaType === "all" ? "全部媒体" : downloadMediaType === "images" ? "仅图片" : downloadMediaType === "videos" ? "仅视频" : "仅 LivePhoto"]]}/><div className="account-actions"><button className="button primary" onClick={() => void createDownloadTask()} disabled={!users.length || cookieValidity !== "valid"}><Plus size={15}/> 创建下载任务</button></div></div>
       </div>
     </section>;
@@ -1761,19 +1873,19 @@ function App() {
           {isLocalBatchKind(task.kind) && task.state === "已暂停" && <button className="icon-button task-action-icon icon-tooltip" data-tooltip={`继续${localBatchLabel(task.kind)}`} aria-label={`继续${localBatchLabel(task.kind)}`} onClick={() => void resumeDeleteTask(task)}><Play size={16} fill="currentColor"/></button>}
           {isLocalBatchKind(task.kind) && task.state === "已完成" && <button className="icon-button task-action-icon icon-tooltip" data-tooltip="已完成" aria-label="已完成" disabled><Check size={16}/></button>}
           {isLocalBatchKind(task.kind) && (task.state === "未开始" || task.state === "失败") && <button className="icon-button task-action-icon icon-tooltip" data-tooltip={task.state === "未开始" ? `执行${localBatchLabel(task.kind)}` : `重新开始${localBatchLabel(task.kind)}`} aria-label={task.state === "未开始" ? `执行${localBatchLabel(task.kind)}` : `重新开始${localBatchLabel(task.kind)}`} disabled={cookieValidity !== "valid"} onClick={() => setDeleteActionTask(task)}>{task.state === "未开始" ? <Play size={16} fill="currentColor"/> : <RefreshCw size={16}/>}</button>}
-          {task.kind === "下载" && task.downloadConfig && <>{task.state === "执行中" || task.state === "排队中" ? <button className="icon-button task-action-icon icon-tooltip" data-tooltip="暂停任务" aria-label="暂停任务" onClick={() => void pauseDownloadTask(task)}><PauseSolid size={16}/></button> : task.state === "暂停中" ? <button className="icon-button task-action-icon icon-tooltip" data-tooltip="正在暂停" aria-label="正在暂停" disabled><PauseSolid size={16}/></button> : task.state === "已暂停" ? <button className="icon-button task-action-icon icon-tooltip" data-tooltip="继续下载" aria-label="继续下载" onClick={() => void resumeDownloadTask(task)}><Play size={16} fill="currentColor"/></button> : task.state === "已完成" ? <button className="icon-button task-action-icon icon-tooltip" data-tooltip="打开下载目录" aria-label="打开下载目录" onClick={() => {
+          {task.kind === "下载" && task.downloadConfig && <>{task.state === "执行中" || task.state === "排队中" ? <button className="icon-button task-action-icon icon-tooltip" data-tooltip="暂停任务" aria-label="暂停任务" onClick={() => void pauseDownloadTask(task)}><PauseSolid size={16}/></button> : task.state === "暂停中" ? <button className="icon-button task-action-icon icon-tooltip" data-tooltip="正在暂停" aria-label="正在暂停" disabled><PauseSolid size={16}/></button> : task.state === "已暂停" ? <button className="icon-button task-action-icon icon-tooltip" data-tooltip="继续下载" aria-label="继续下载" onClick={() => void resumeDownloadTask(task)}><Play size={16} fill="currentColor"/></button> : task.state === "已完成" ? <><button className="icon-button task-action-icon icon-tooltip" data-tooltip="重新下载（忽略下载记录）" aria-label="重新下载（忽略下载记录）" disabled={cookieValidity === "checking"} onClick={() => void executeDownloadTask(task, { force: true })}><RefreshCw size={16}/></button><button className="icon-button task-action-icon icon-tooltip" data-tooltip="打开下载目录" aria-label="打开下载目录" onClick={() => {
              const config = task.downloadConfig!;
              const targetFolder = config.users.length === 1
                ? buildFolderName(config.folderTemplate, {
                    USER_SCREEN_NAME: task.downloadResults?.length === 1
                      ? task.downloadResults[0].user
                      : config.userDetails?.find(item => item.input === config.users[0])?.screenName?.trim() || extractWeiboUid(config.users[0]),
-                   POST_TIME: "", POST_ID: "", MEDIA_INDEX: "", EXT: "",
+                   POST_DATETIME: "", POST_DATE: "", POST_ID: "", POST_BID: "", MEDIA_INDEX: "", MEDIA_ID: "", USER_ID: extractWeiboUid(config.users[0]),
                  })
                : null;
              void invoke("open_download_directory", { downloadDir: config.downloadDir, targetFolder })
                .catch(reason => notify(`打开下载目录失败：${String(reason)}`));
-           }}><FolderOpen size={16}/></button> : <button className="icon-button task-action-icon icon-tooltip" data-tooltip={task.state === "失败" ? "重新开始下载" : "开始下载"} aria-label={task.state === "失败" ? "重新开始下载" : "开始下载"} disabled={cookieValidity === "checking"} onClick={() => void executeDownloadTask(task)}>{task.state === "失败" ? <RefreshCw size={16}/> : <Play size={16} fill="currentColor"/>}</button>}</>}
+           }}><FolderOpen size={16}/></button></> : <button className="icon-button task-action-icon icon-tooltip" data-tooltip={task.state === "失败" ? "重新开始下载" : "开始下载"} aria-label={task.state === "失败" ? "重新开始下载" : "开始下载"} disabled={cookieValidity === "checking"} onClick={() => void executeDownloadTask(task)}>{task.state === "失败" ? <RefreshCw size={16}/> : <Play size={16} fill="currentColor"/>}</button>}</>}
         </div></td>
         <td><button className="icon-button task-action-icon icon-tooltip" data-tooltip="更多" aria-label="更多任务信息" onClick={() => setMoreTask(task)}><MoreHorizontal size={17}/></button></td>
       </tr>)}</tbody></table>{tasks.length === 0 && <EmptyState title="暂无任务" description="创建删除任务后会显示在这里；执行前会再次要求确认。" />}</div></div>      {moreTask && <div className="modal-backdrop" role="presentation"><div className="modal more-task-modal" role="dialog" aria-modal="true" aria-labelledby="more-task-title"><button className="icon-button more-task-close icon-tooltip" data-tooltip="关闭" aria-label="关闭任务详情" onClick={() => setMoreTask(null)}><X size={17}/></button><div className="modal-icon" style={{background:"#eef2ff",color:"#4f67ce"}}><MoreHorizontal/></div><h3 id="more-task-title">{moreTask.title}</h3>
@@ -1786,7 +1898,7 @@ function App() {
           {moreTask.results && moreTask.results.length > 0 && <div><strong>逐条结果：</strong><div style={{display:"grid",gap:6,marginTop:6}}>{moreTask.results.map(item => <div key={item.postId}>{item.postId} {item.state} {item.detail}</div>)}</div></div>}
           {moreTask.downloadConfig && <div><strong>目标用户：</strong><div style={{display:"grid",gap:5,marginTop:6}}>{moreTask.downloadConfig.users.map((user, index) => { const detail = moreTask.downloadConfig!.userDetails?.find(item => item.input === user); const uid = detail?.uid || extractWeiboUid(user); const url = uid ? `https://weibo.com/u/${uid}` : user; const label = detail?.screenName?.trim() || (uid ? `UID ${uid}` : "昵称未识别"); return <div key={user + index}>{label}：{url}</div>; })}</div></div>}
           {moreTask.downloadConfig && <div><strong>筛选条件：</strong><div style={{display:"grid",gap:5,marginTop:6}}><div>开始日期：{moreTask.downloadConfig.dateFrom || "不限"}</div><div>结束日期：{moreTask.downloadConfig.dateTo || "不限"}</div><div>媒体类型：{moreTask.downloadConfig.mediaType === "all" ? "全部媒体" : moreTask.downloadConfig.mediaType === "images" ? "仅图片" : moreTask.downloadConfig.mediaType === "videos" ? "仅视频" : "仅 LivePhoto"}</div></div></div>}
-          {moreTask.downloadConfig && <div><strong>下载设置：</strong><div style={{display:"grid",gap:5,marginTop:6}}><div>下载目录：{moreTask.downloadConfig.downloadDir}</div><div>修改创建日期：{moreTask.downloadConfig.modifyFileTime ? "开启" : "关闭"}</div><div>文件夹模板：{moreTask.downloadConfig.folderTemplate}</div><div>文件名模板：{moreTask.downloadConfig.fileTemplate}</div></div></div>}
+          {moreTask.downloadConfig && <div><strong>下载设置：</strong><div style={{display:"grid",gap:5,marginTop:6}}><div>下载目录：{moreTask.downloadConfig.downloadDir}</div><div>修改创建日期：{moreTask.downloadConfig.modifyFileTime ? "开启" : "关闭"}</div><div>实况照片：{(moreTask.downloadConfig.livePhotoMode ?? "both") === "both" ? "静态图 + 实况视频" : moreTask.downloadConfig.livePhotoMode === "image" ? "仅静态图" : "仅实况视频"}</div><div>视频封面：{moreTask.downloadConfig.downloadVideoCover ? "下载" : "不下载"}</div><div>文件夹模板：{moreTask.downloadConfig.folderTemplate}</div><div>文件名模板：{moreTask.downloadConfig.fileTemplate}</div></div></div>}
           {moreTask.downloadResults && moreTask.downloadResults.length > 0 && <div><strong>执行结果：</strong><div style={{marginTop:6}}>完成：下载 {moreTask.downloadResults.reduce((total, item) => total + item.downloaded, 0)}，跳过 {moreTask.downloadResults.reduce((total, item) => total + item.skipped, 0)}，失败 {moreTask.downloadResults.reduce((total, item) => total + item.failed, 0)}</div></div>}
         </div></div></div>}
             {deleteActionTask && <div className="modal-backdrop" role="presentation"><div className="modal" role="dialog" aria-modal="true" aria-labelledby="delete-action-title"><div className="modal-icon warning">{deleteActionTask.kind === "取消赞" ? <ThumbsDown/> : deleteActionTask.kind === "评论" ? <MessageSquare/> : deleteActionTask.kind === "取关" ? <UserMinus/> : <Trash2/>}</div><h3 id="delete-action-title">{deleteActionTask.state === "失败" ? `确认重试${localBatchLabel(deleteActionTask.kind)}任务` : `确认执行${localBatchLabel(deleteActionTask.kind)}任务`}</h3><p>{deleteActionTask.state === "失败" ? `任务“${deleteActionTask.title}”此前未完整完成。重试时会跳过已确认成功的项目，只处理失败或未处理项目。` : `即将向微博发送真实${localBatchLabel(deleteActionTask.kind)}请求。任务“${deleteActionTask.title}”将逐条执行。`}</p><div className="warning-box">{deleteActionTask.kind === "取消赞" ? "取消点赞不可恢复，需要重新手动点赞才能恢复。" : deleteActionTask.kind === "评论" ? "评论删除不可恢复，删除后无法找回。" : deleteActionTask.kind === "取关" ? "取消关注不可恢复，需要重新搜索并关注该用户才能恢复。" : "微博删除不可恢复，请确认任务内容后继续。"}</div><div className="modal-actions"><button className="button ghost" onClick={() => { setDeleteActionTask(null); setPendingDeleteStartIds([]); }}>取消</button><button className="button danger" onClick={() => void confirmDeleteTask()}>确认执行</button></div></div></div>}
@@ -1798,25 +1910,31 @@ function App() {
       <div className="settings-main">
         <section className="panel settings-section" id="settings-general">
           <div className="panel-title"><div><strong>常规设置</strong><span>个性化应用显示与任务行为</span></div></div>
-          <Field label="主题"><select value={theme} onChange={e => { const nextTheme = e.target.value as ThemePreference; setTheme(nextTheme); void invoke("save_app_setting", { key: "theme", value: nextTheme }).catch(reason => notify("保存主题失败：" + String(reason))); }}><option value="system">{dark ? "跟随系统（当前为深色）" : "跟随系统（当前为浅色）"}</option><option value="light">浅色</option><option value="dark">深色</option></select></Field>
+          <div className="setting-row setting-row-first"><div><strong>主题</strong><span>选择浅色、深色，或跟随系统外观</span></div><select className="theme-select" aria-label="主题" value={theme} onChange={e => { const nextTheme = e.target.value as ThemePreference; setTheme(nextTheme); void invoke("save_app_setting", { key: "theme", value: nextTheme }).catch(reason => notify("保存主题失败：" + String(reason))); }}><option value="system">{dark ? "跟随系统（当前为深色）" : "跟随系统（当前为浅色）"}</option><option value="light">浅色</option><option value="dark">深色</option></select></div>
           <div className="setting-row request-interval-row"><div><strong>请求间隔</strong><span>统一配置网络请求的等待间隔</span></div><div className="request-interval-controls"><select aria-label="请求间隔模式" value={requestIntervalMode} onChange={e => { const mode = e.target.value as "fixed" | "random"; setRequestIntervalMode(mode); void saveRequestInterval({ mode, fixedMs: Number(requestDelay), minMs: Number(requestMinDelay), maxMs: Number(requestMaxDelay) }); }}><option value="fixed">固定间隔</option><option value="random">随机范围</option></select>{requestIntervalMode === "fixed" ? <select aria-label="固定请求间隔" value={requestDelay} onChange={e => { setRequestDelay(e.target.value); void saveRequestInterval({ mode: "fixed", fixedMs: Number(e.target.value), minMs: Number(requestMinDelay), maxMs: Number(requestMaxDelay) }); }}><option value="800">800 毫秒</option><option value="1200">1200 毫秒</option><option value="2000">2000 毫秒</option><option value="3000">3000 毫秒</option><option value="5000">5000 毫秒</option></select> : <div className="request-range"><label>最短 <input type="number" min="500" max="30000" step="100" value={requestMinDelay} onChange={e => setRequestMinDelay(e.target.value)} onBlur={() => { const min = Math.max(500, Number(requestMinDelay) || 500); const max = Math.max(min, Number(requestMaxDelay) || min); void saveRequestInterval({ mode: "random", fixedMs: Number(requestDelay), minMs: min, maxMs: max }); }} /> ms</label><label>最长 <input type="number" min="500" max="60000" step="100" value={requestMaxDelay} onChange={e => setRequestMaxDelay(e.target.value)} onBlur={() => { const min = Math.max(500, Number(requestMinDelay) || 500); const max = Math.max(min, Number(requestMaxDelay) || min); void saveRequestInterval({ mode: "random", fixedMs: Number(requestDelay), minMs: min, maxMs: max }); }} /> ms</label></div>}</div></div>
           <div className="setting-row"><div><strong>运行日志</strong><span>记录前后端关键操作与错误，关闭后停止写入</span></div><label className="log-toggle"><input type="checkbox" checked={loggingEnabled} onChange={e => { void toggleLogging(e.target.checked); }} /><span>{loggingEnabled ? "已开启" : "已关闭"}</span></label></div>
           <div className="setting-row"><div><strong>日志文件夹</strong><span>查看已保存的运行日志文件</span></div><button className="button secondary" onClick={() => { void openLogFolder(); }}><FolderOpen size={15}/> 打开日志文件夹</button></div>
         </section>
         <section className="panel settings-section" id="settings-filename">
-          <div className="panel-title"><div><strong>文件与文件夹命名</strong><span>点击变量可插入到当前选中的模板输入框</span></div></div>
+          <div className="panel-title"><div><strong>下载设置</strong><span>下载完成后的文件时间处理，以及文件与文件夹命名规则</span></div></div>
+          <div className="setting-row setting-row-first"><div><strong>修改创建日期</strong><span>下载完成后把文件的创建、修改和访问时间改为微博发布时间</span></div><label className="switch-control" aria-label="修改创建日期"><input type="checkbox" checked={modifyDownloadFileTime} onChange={e => { const next = e.target.checked; setModifyDownloadFileTime(next); void invoke("save_app_setting", { key: "modifyFileTime", value: next }).catch(reason => notify("保存修改创建日期设置失败：" + String(reason))); }} /><span className="switch-track"><span className="switch-thumb" /></span></label></div>
+          <div className="setting-row"><div><strong>下载视频封面图</strong><span>封面与视频共用同一个编号，只在下载视频时保存，默认关闭</span></div><label className="switch-control" aria-label="下载视频封面图"><input type="checkbox" checked={downloadVideoCover} onChange={e => { const next = e.target.checked; setDownloadVideoCover(next); void invoke("save_app_setting", { key: "downloadVideoCover", value: next }).catch(reason => notify("保存视频封面设置失败：" + String(reason))); }} /><span className="switch-track"><span className="switch-thumb" /></span></label></div>
+          <div className="setting-row"><div><strong>实况照片保存方式</strong><span>静态图和实况视频分开保存，或只保留其中一种；仅视频任务不会下载实况照片</span></div><select aria-label="实况照片保存方式" value={livePhotoMode} onChange={e => { const next = e.target.value as "both" | "image" | "video"; setLivePhotoMode(next); void invoke("save_app_setting", { key: "livePhotoMode", value: next }).catch(reason => notify("保存实况照片设置失败：" + String(reason))); }}><option value="both">静态图 + 实况视频</option><option value="image">仅静态图</option><option value="video">仅实况视频</option></select></div>
+          <div className="setting-row"><div><strong>下载记录 <span className="icon-tooltip tooltip-right download-record-help" data-tooltip="开启后会记住下过的文件，下次自动跳过；关闭后只按目标文件夹里的同名文件判断" tabIndex={0} aria-label="下载记录说明"><CircleHelp size={13}/></span></strong></div><div className="download-record-controls"><label className="switch-control" aria-label="下载记录"><input type="checkbox" checked={downloadRecordEnabled} onChange={e => { const next = e.target.checked; setDownloadRecordEnabled(next); void invoke("save_app_setting", { key: "downloadRecordEnabled", value: next }).catch(reason => notify("保存下载记录设置失败：" + String(reason))); }} /><span className="switch-track"><span className="switch-thumb" /></span></label><button className="button secondary icon-tooltip tooltip-end" data-tooltip="查找和删除下载记录" aria-label="搜索下载记录" onClick={() => setShowRecordSearch(true)}><Search size={15}/></button><button className="button secondary icon-tooltip tooltip-end" data-tooltip="导出全部下载记录为 JSON 文件" aria-label="导出下载记录" disabled={recordTransferBusy} onClick={() => void exportDownloadRecords()}><Download size={15}/></button><button className="button secondary icon-tooltip tooltip-end" data-tooltip="从导出的 JSON 文件导入下载记录，与现有记录合并" aria-label="导入下载记录" disabled={recordTransferBusy} onClick={() => void importDownloadRecords()}><Upload size={15}/></button></div></div>
+          {downloadRecordEnabled && <div className="setting-row"><div><strong>判重模式</strong></div><span className="icon-tooltip tooltip-left download-record-select" data-tooltip="单一判重只看下载记录；混合判重是下载记录和目标文件夹里的同名文件，任一个命中就跳过"><select aria-label="判重模式" value={downloadRecordMode} onChange={e => { const next = e.target.value as "database" | "both"; setDownloadRecordMode(next); void invoke("save_app_setting", { key: "downloadRecordMode", value: next }).catch(reason => notify("保存判重模式失败：" + String(reason))); }}><option value="database">单一判重</option><option value="both">混合判重</option></select></span></div>}
+          <div className="settings-subheading"><strong>文件与文件夹命名</strong><span>下载文件夹与文件名的命名规则，扩展名会自动补全</span></div>
           <div className="template-field">
             <Field label="下载文件夹命名模板">
               <TemplateEditor ref={folderTemplateRef} value={filenameSettings.folderTemplate} onFocus={() => setTemplateTarget("folder")} onChange={next => saveFilenameSettings({...filenameSettings, folderTemplate: next})} placeholder="%USER_SCREEN_NAME%" ariaLabel="下载文件夹命名模板" />
             </Field>
             <p className="template-help">文件夹示例：{previewFoldername}</p>
             <Field label="下载文件名模板">
-              <TemplateEditor ref={fileTemplateRef} value={filenameSettings.fileTemplate} onFocus={() => setTemplateTarget("file")} onChange={next => saveFilenameSettings({...filenameSettings, fileTemplate: next})} placeholder="%USER_SCREEN_NAME% [%POST_TIME%] %POST_ID%_%MEDIA_INDEX%%EXT%" ariaLabel="下载文件名模板" />
+              <TemplateEditor ref={fileTemplateRef} value={filenameSettings.fileTemplate} onFocus={() => setTemplateTarget("file")} onChange={next => saveFilenameSettings({...filenameSettings, fileTemplate: next})} placeholder="%USER_SCREEN_NAME% [%POST_DATETIME%] %POST_ID%_%MEDIA_INDEX%" ariaLabel="下载文件名模板" />
             </Field>
             <p className="template-help">文件名示例：{previewFilename}</p>
           </div>
           <div className="variable-picker">
-            <div className="variable-picker-heading"><strong>可用变量</strong><span>当前插入目标：{templateTarget === "file" ? "文件名模板" : "文件夹模板"}</span></div>
+            <div className="variable-picker-heading"><strong>可用变量</strong><span>点击变量插入 · 当前插入目标：{templateTarget === "file" ? "文件名模板" : "文件夹模板"}</span></div>
             <div className="variable-grid">{filenameVariables.map((variable: TemplateVariable) => <button type="button" className="variable-chip icon-tooltip" key={variable.token} data-tooltip={variable.description} onMouseDown={e => e.preventDefault()} onClick={() => {
               // 插入到最近聚焦的模板编辑器光标处；没聚焦过则追加到末尾。
               const editor = templateTarget === "file" ? fileTemplateRef.current : folderTemplateRef.current;
@@ -1826,12 +1944,37 @@ function App() {
         </section>
 
       </div>
+      {showRecordSearch && <div className="modal-backdrop" role="presentation"><div className="modal record-search-modal" role="dialog" aria-modal="true" aria-labelledby="record-search-title">
+        <button className="icon-button more-task-close icon-tooltip" data-tooltip="关闭" aria-label="关闭下载记录搜索" onClick={() => setShowRecordSearch(false)}><X size={17}/></button>
+        <div className="modal-icon" style={{background:"#eef2ff",color:"#4f67ce"}}><Search/></div>
+        <h3 id="record-search-title">下载记录</h3>
+        <p>一个输入框同时模糊查找账户名、账号 id、推文 id、媒体文件 id 或文件名；留空直接搜索可查看全部记录。删除只移除记录，不会删除磁盘文件。</p>
+        <div className="record-search-fields">
+          <Field label="搜索记录"><input placeholder="输入账户名、账号 id、推文 id、媒体文件 id 或文件名，可只输入一部分" value={recordSearchQuery} onChange={e => setRecordSearchQuery(e.target.value)} onKeyDown={e => { if (e.key === "Enter") { if (e.nativeEvent.isComposing || e.keyCode === 229) return; void searchDownloadRecords(); } }} /></Field>
+        </div>
+        <div className="record-search-actions"><button className="button primary" disabled={recordSearchBusy} onClick={() => void searchDownloadRecords()}>{recordSearchBusy ? "搜索中…" : "搜索"}</button></div>
+        {recordError && <div className="auth-error" style={{margin:"12px 0 0"}} role="alert">{recordError}</div>}
+        {recordSearched && (recordResults.length === 0
+          ? <EmptyState title="没有匹配的下载记录" description="可调整关键词后重新搜索；留空会列出全部记录。" />
+          : <>
+              <div className="record-result-bar"><label className="inline-toggle"><input type="checkbox" aria-label="全选下载记录" checked={recordResults.every(item => recordChecks[recordKey(item)])} onChange={e => setRecordChecks(e.target.checked ? Object.fromEntries(recordResults.map(item => [recordKey(item), true])) : {})} />全选</label><span>共 {recordResults.length} 条，已选 {recordSelectedCount} 条</span><button className="button danger icon-tooltip" data-tooltip="删除选中的记录" aria-label="删除选中的记录" disabled={!recordSelectedCount || recordActionBusy} onClick={() => void deleteDownloadRecords(recordResults.filter(item => recordChecks[recordKey(item)]))}><Trash2 size={15}/></button></div>
+              <div className="table-wrap record-result-table"><table><thead><tr><th aria-label="选择"/><th>账号名</th><th>账号 id</th><th>推文 id</th><th>媒体文件 id</th><th>文件名</th><th>操作</th></tr></thead><tbody>{recordResults.map(item => <tr key={recordKey(item)}>
+                <td><input type="checkbox" aria-label={`选择记录 ${item.mediaId}`} checked={Boolean(recordChecks[recordKey(item)])} onChange={e => setRecordChecks(current => ({ ...current, [recordKey(item)]: e.target.checked }))}/></td>
+                <td>{item.accountName}</td>
+                <td>{item.accountId}</td>
+                <td>{item.postId}</td>
+                <td>{item.mediaId}</td>
+                <td><span className="record-file-name" title={item.fileName}>{item.fileName}</span></td>
+                <td><button className="icon-button icon-tooltip" data-tooltip="删除这条记录" aria-label="删除这条记录" disabled={recordActionBusy} onClick={() => void deleteDownloadRecords([item])}><Trash2 size={15}/></button></td>
+              </tr>)}</tbody></table></div>
+            </>)}
+      </div></div>}
     </section>;
     return <section className="page-stack"><PageHeading title="Cookie 管理" subtitle="扫码登录或导入 Cookie" /><Accounts notify={notify} onCookieDeleted={resetAfterCookieDeleted} onCookieStatusChange={refreshCookieValidity} /></section>;
   };
   // 应用外壳固定视口尺寸，滚动仅交由右侧内容区处理。
   return <div className={dark ? "app-shell dark" : "app-shell"}>
-    <aside className="sidebar"><div className="brand"><div className="brand-mark"><img src="/weibo-logo.svg" alt="" /></div><div><strong>Weibo Manager</strong><span>微博管理工作台</span></div></div><nav>{["概览","微博管理","系统"].map(group => <div className="nav-group" key={group}><div className="nav-group-label">{group}</div>{nav.filter(item => item.group === group).map(item => { const Icon = item.icon; return <React.Fragment key={item.id}><button className={page === item.id ? "nav-item active" : "nav-item"} onClick={() => { if (item.id === "settings") { if (page === "settings" && settingsExpanded) { setSettingsExpanded(false); } else { setPage("settings"); setSettingsExpanded(true); setSettingSection("general"); } } else { setPage(item.id); setSettingsExpanded(false); } }}><Icon size={17}/><span>{item.label}</span>{item.id === "tasks" && <span className="nav-count">{tasks.length}</span>}{item.id === "settings" && <ChevronDown size={14} className={settingsExpanded ? "nav-chevron expanded" : "nav-chevron"}/>}</button>{item.id === "settings" && page === "settings" && settingsExpanded && <div className="settings-subnav"><button className={settingSection === "general" ? "settings-subnav-item active" : "settings-subnav-item"} onClick={() => { setSettingSection("general"); setSettingsExpanded(true); document.getElementById("settings-general")?.scrollIntoView({behavior:"smooth",block:"start"}); }}><Settings2 size={14}/>常规设置</button><button className={settingSection === "filename" ? "settings-subnav-item active" : "settings-subnav-item"} onClick={() => { setSettingSection("filename"); setSettingsExpanded(true); document.getElementById("settings-filename")?.scrollIntoView({behavior:"smooth",block:"start"}); }}><FileImage size={14}/>文件命名</button></div>}</React.Fragment>; })}</div>)}</nav></aside>
+    <aside className="sidebar"><div className="brand"><div className="brand-mark"><img src="/weibo-logo.svg" alt="" /></div><div><strong>Weibo Manager</strong><span>微博管理工作台</span></div></div><nav>{["概览","微博管理","系统"].map(group => <div className="nav-group" key={group}><div className="nav-group-label">{group}</div>{nav.filter(item => item.group === group).map(item => { const Icon = item.icon; return <React.Fragment key={item.id}><button className={page === item.id ? "nav-item active" : "nav-item"} onClick={() => { if (item.id === "settings") { if (page === "settings" && settingsExpanded) { setSettingsExpanded(false); } else { setPage("settings"); setSettingsExpanded(true); setSettingSection("general"); } } else { setPage(item.id); setSettingsExpanded(false); } }}><Icon size={17}/><span>{item.label}</span>{item.id === "tasks" && <span className="nav-count">{tasks.length}</span>}{item.id === "settings" && <ChevronDown size={14} className={settingsExpanded ? "nav-chevron expanded" : "nav-chevron"}/>}</button>{item.id === "settings" && page === "settings" && settingsExpanded && <div className="settings-subnav"><button className={settingSection === "general" ? "settings-subnav-item active" : "settings-subnav-item"} onClick={() => { setSettingSection("general"); setSettingsExpanded(true); document.getElementById("settings-general")?.scrollIntoView({behavior:"smooth",block:"start"}); }}><Settings2 size={14}/>常规设置</button><button className={settingSection === "filename" ? "settings-subnav-item active" : "settings-subnav-item"} onClick={() => { setSettingSection("filename"); setSettingsExpanded(true); document.getElementById("settings-filename")?.scrollIntoView({behavior:"smooth",block:"start"}); }}><CloudDownload size={14}/>下载设置</button></div>}</React.Fragment>; })}</div>)}</nav></aside>
     <main className="main-area"><div className={page === "dashboard" || page === "accounts" ? "content content-centered" : page === "tasks" ? "content task-center-content" : "content"}>{renderPage()}</div></main>
     {toast && <div className="toast"><Check size={17}/>{toast}</div>}
   </div>;

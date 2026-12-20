@@ -43,7 +43,7 @@ pub struct FilenameSettings {
 }
 impl Default for FilenameSettings {
     fn default() -> Self {
-        Self { file_template: "%USER_SCREEN_NAME% [%POST_TIME%] %POST_ID%_%MEDIA_INDEX%%EXT%".into(), folder_template: "%USER_SCREEN_NAME%".into() }
+        Self { file_template: "%USER_SCREEN_NAME% [%POST_DATETIME%] %POST_ID%_%MEDIA_INDEX%".into(), folder_template: "%USER_SCREEN_NAME%".into() }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,8 +54,17 @@ pub struct AppSettings {
     #[serde(default)] pub download_directory: String,
     #[serde(default)] pub request_interval: RequestIntervalConfig,
     #[serde(default)] pub logging_enabled: bool,
+    #[serde(default = "default_modify_file_time")] pub modify_file_time: bool,
+    #[serde(default = "default_live_photo_mode")] pub live_photo_mode: String,
+    #[serde(default)] pub download_video_cover: bool,
+    #[serde(default = "default_download_record_enabled")] pub download_record_enabled: bool,
+    #[serde(default = "default_download_record_mode")] pub download_record_mode: String,
 }
 fn default_theme() -> String { "system".into() }
+fn default_modify_file_time() -> bool { true }
+fn default_live_photo_mode() -> String { "both".into() }
+fn default_download_record_enabled() -> bool { true }
+fn default_download_record_mode() -> String { "database".into() }
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -64,6 +73,11 @@ impl Default for AppSettings {
             download_directory: String::new(),
             request_interval: RequestIntervalConfig::default(),
             logging_enabled: false,
+            modify_file_time: default_modify_file_time(),
+            live_photo_mode: default_live_photo_mode(),
+            download_video_cover: false,
+            download_record_enabled: default_download_record_enabled(),
+            download_record_mode: default_download_record_mode(),
         }
     }
 }
@@ -161,6 +175,25 @@ pub fn save_app_setting(app: AppHandle, key: String, value: Value) -> Result<App
         }
         "loggingEnabled" => {
             if let Some(enabled) = value.as_bool() { settings.logging_enabled = enabled; }
+        }
+        "modifyFileTime" => {
+            if let Some(enabled) = value.as_bool() { settings.modify_file_time = enabled; }
+        }
+        "livePhotoMode" => {
+            if let Some(mode) = value.as_str().filter(|v| ["both", "image", "video"].contains(v)) {
+                settings.live_photo_mode = mode.to_string();
+            }
+        }
+        "downloadVideoCover" => {
+            if let Some(enabled) = value.as_bool() { settings.download_video_cover = enabled; }
+        }
+        "downloadRecordEnabled" => {
+            if let Some(enabled) = value.as_bool() { settings.download_record_enabled = enabled; }
+        }
+        "downloadRecordMode" => {
+            if let Some(mode) = value.as_str().filter(|v| ["database", "both"].contains(v)) {
+                settings.download_record_mode = mode.to_string();
+            }
         }
         _ => {}
     })
