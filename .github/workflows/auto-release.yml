@@ -101,19 +101,19 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
-            artifact: weibo-manager-windows
+            platform: windows-x64
             path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
           - name: macOS Apple Silicon
             os: macos-15
             target: aarch64-apple-darwin
             bundles: dmg
-            artifact: weibo-manager-macos-applesilicon
+            platform: macos-applesilicon
             path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - name: macOS Intel
             os: macos-15-intel
             target: x86_64-apple-darwin
             bundles: dmg
-            artifact: weibo-manager-macos-intel
+            platform: macos-intel
             path: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
     runs-on: ${{ matrix.os }}
     steps:
@@ -172,7 +172,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
+          name: weibo-manager-v${{ needs.prepare.outputs.version }}-${{ matrix.platform }}
           path: ${{ matrix.path }}
           if-no-files-found: error
           retention-days: 14
@@ -243,6 +243,25 @@ jobs:
           pattern: weibo-manager-*
           path: release-assets
           merge-multiple: true
+
+      - name: Rename release assets
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+          windows=( *-setup.exe )
+          macos_arm=( *aarch64.dmg )
+          macos_intel=( *x64.dmg )
+          if [ ${#windows[@]} -ne 1 ] || [ ${#macos_arm[@]} -ne 1 ] || [ ${#macos_intel[@]} -ne 1 ]; then
+            echo "::error::发布产物数量不符合预期"
+            ls -la
+            exit 1
+          fi
+          mv "${windows[0]}" "weibo-manager-v${VERSION}-windows-x64-setup.exe"
+          mv "${macos_arm[0]}" "weibo-manager-v${VERSION}-macos-applesilicon.dmg"
+          mv "${macos_intel[0]}" "weibo-manager-v${VERSION}-macos-intel.dmg"
 
       - name: Create GitHub Release
         env:

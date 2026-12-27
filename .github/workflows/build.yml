@@ -22,19 +22,19 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             bundles: nsis
-            artifact: weibo-manager-windows
+            platform: windows-x64
             path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
           - name: macOS Apple Silicon
             os: macos-15
             target: aarch64-apple-darwin
             bundles: dmg
-            artifact: weibo-manager-macos-applesilicon
+            platform: macos-applesilicon
             path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - name: macOS Intel
             os: macos-15-intel
             target: x86_64-apple-darwin
             bundles: dmg
-            artifact: weibo-manager-macos-intel
+            platform: macos-intel
             path: src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg
     runs-on: ${{ matrix.os }}
     steps:
@@ -45,6 +45,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -74,7 +79,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}-${{ github.ref_name }}-${{ github.sha }}
+          name: weibo-manager-v${{ steps.version.outputs.version }}-${{ matrix.platform }}-${{ github.ref_name }}-${{ github.sha }}
           path: ${{ matrix.path }}
           if-no-files-found: error
           retention-days: 14
