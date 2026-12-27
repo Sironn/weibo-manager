@@ -1,6 +1,6 @@
 [package]
 name = "weibo-manager"
-version = "0.0.1"
+version = "1.0.0"
 description = "Cross-platform desktop Weibo manager"
 authors = ["Weibo Manager"]
 edition = "2021"
