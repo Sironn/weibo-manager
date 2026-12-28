@@ -232,7 +232,7 @@ jobs:
 
           git push origin HEAD:main
           RELEASE_COMMIT="$(git rev-parse HEAD)"
-          echo "release_commit=$RELEASE_COMMIT" >> "$GITHUB_ENV"
+          echo "RELEASE_COMMIT=$RELEASE_COMMIT" >> "$GITHUB_ENV"
 
           git tag "v${VERSION}" "$RELEASE_COMMIT"
           git push origin "v${VERSION}"
