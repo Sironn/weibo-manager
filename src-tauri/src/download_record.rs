@@ -166,42 +166,27 @@ pub fn delete_download_records(app: AppHandle, records: Vec<DownloadRecordKey>) 
     Ok(removed)
 }
 
-/// 把全部下载记录导出为 JSON 文件；取消保存返回 None。
-#[tauri::command]
-pub fn export_download_records(app: AppHandle) -> Result<Option<ExportRecordsResult>, String> {
-    let db = open_record_db(&app)?;
+/// 生成与本地导出文件一致的 JSON，供本地导出和 WebDAV 上传共用。
+pub(crate) fn export_records_json(app: &AppHandle) -> Result<(String, usize), String> {
+    let db = open_record_db(app)?;
     let records = query_records(&db, "")?;
     let count = records.len();
-    let default_name = format!("weibo-download-records-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-    let mut dialog = app.dialog().file().add_filter("JSON 文件", &["json"]).set_file_name(&default_name);
-    if let Ok(dir) = app.path().download_dir() {
-        if dir.is_dir() { dialog = dialog.set_directory(dir); }
-    }
-    let Some(selected) = dialog.blocking_save_file() else { return Ok(None); };
-    let mut path = selected.into_path().map_err(|e| format!("无法读取所选保存路径：{e}"))?;
-    if path.extension().is_none() { path.set_extension("json"); }
     let payload = DownloadRecordFile {
         version: EXPORT_VERSION,
         exported_at: chrono::Local::now().to_rfc3339(),
         records,
     };
-    let json = serde_json::to_vec_pretty(&payload).map_err(|e| format!("生成导出文件失败：{e}"))?;
-    fs::write(&path, json).map_err(|e| format!("写入导出文件失败：{e}"))?;
-    Ok(Some(ExportRecordsResult { count }))
+    let json = serde_json::to_string_pretty(&payload).map_err(|e| format!("生成导出文件失败：{e}"))?;
+    Ok((json, count))
 }
 
-/// 从导出的 JSON 文件导入记录，按 (account_id, media_id, role) 合并：已存在则更新，空主键记录忽略。
-#[tauri::command]
-pub fn import_download_records(app: AppHandle) -> Result<Option<ImportRecordsResult>, String> {
-    let dialog = app.dialog().file().add_filter("JSON 文件", &["json"]);
-    let Some(selected) = dialog.blocking_pick_file() else { return Ok(None); };
-    let path = selected.into_path().map_err(|e| format!("无法读取所选文件：{e}"))?;
-    let raw = fs::read_to_string(&path).map_err(|e| format!("读取导入文件失败：{e}"))?;
-    let payload: DownloadRecordFile = serde_json::from_str(&raw).map_err(|e| format!("导入文件格式不正确：{e}"))?;
+/// 解析备份 JSON 并合并入库，供本地导入和 WebDAV 恢复共用。
+pub(crate) fn merge_backup_json(app: &AppHandle, raw: &str) -> Result<ImportRecordsResult, String> {
+    let payload: DownloadRecordFile = serde_json::from_str(raw).map_err(|e| format!("导入文件格式不正确：{e}"))?;
     if payload.version != EXPORT_VERSION {
         return Err(format!("不支持的下载记录文件版本：{}", payload.version));
     }
-    let mut db = open_record_db(&app)?;
+    let mut db = open_record_db(app)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("无法开始导入下载记录事务：{e}"))?;
     let mut added = 0usize;
@@ -225,5 +210,31 @@ pub fn import_download_records(app: AppHandle) -> Result<Option<ImportRecordsRes
         if exists { updated += 1; } else { added += 1; }
     }
     tx.commit().map_err(|e| format!("提交导入下载记录事务失败：{e}"))?;
-    Ok(Some(ImportRecordsResult { added, updated, ignored }))
+    Ok(ImportRecordsResult { added, updated, ignored })
+}
+
+/// 把全部下载记录导出为 JSON 文件；取消保存返回 None。
+#[tauri::command]
+pub fn export_download_records(app: AppHandle) -> Result<Option<ExportRecordsResult>, String> {
+    let (json, count) = export_records_json(&app)?;
+    let default_name = format!("weibo-download-records-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    let mut dialog = app.dialog().file().add_filter("JSON 文件", &["json"]).set_file_name(&default_name);
+    if let Ok(dir) = app.path().download_dir() {
+        if dir.is_dir() { dialog = dialog.set_directory(dir); }
+    }
+    let Some(selected) = dialog.blocking_save_file() else { return Ok(None); };
+    let mut path = selected.into_path().map_err(|e| format!("无法读取所选保存路径：{e}"))?;
+    if path.extension().is_none() { path.set_extension("json"); }
+    fs::write(&path, json).map_err(|e| format!("写入导出文件失败：{e}"))?;
+    Ok(Some(ExportRecordsResult { count }))
+}
+
+/// 从导出的 JSON 文件导入记录，按 (account_id, media_id, role) 合并：已存在则更新，空主键记录忽略。
+#[tauri::command]
+pub fn import_download_records(app: AppHandle) -> Result<Option<ImportRecordsResult>, String> {
+    let dialog = app.dialog().file().add_filter("JSON 文件", &["json"]);
+    let Some(selected) = dialog.blocking_pick_file() else { return Ok(None); };
+    let path = selected.into_path().map_err(|e| format!("无法读取所选文件：{e}"))?;
+    let raw = fs::read_to_string(&path).map_err(|e| format!("读取导入文件失败：{e}"))?;
+    Ok(Some(merge_backup_json(&app, &raw)?))
 }

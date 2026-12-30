@@ -8,6 +8,7 @@ mod logger;
 mod settings;
 mod task_execution;
 mod unlike;
+mod webdav;
 
 use rusqlite::Connection;
 use std::{fs, path::PathBuf};
@@ -33,10 +34,24 @@ pub fn run() {
             // 启动时从独立配置文件恢复 Cookie；Cookie 不写入日志。
             app.manage(auth::SessionStore::from_saved_cookie(saved_settings.cookie.clone()));
             if let Some(window) = app.get_webview_window("main") {
-                let width = saved_settings.window_size.width.unwrap_or(1280.0).clamp(980.0, 2400.0);
-                let height = saved_settings.window_size.height.unwrap_or(820.0).clamp(640.0, 1800.0);
+                // 首次启动没有保存尺寸时，按扣除任务栏后的工作区逻辑尺寸的 65%×75% 计算，不低于最小尺寸；有记录则恢复上次尺寸。
+                let ratio_size = window.current_monitor().ok().flatten().map(|monitor| {
+                    let scale = monitor.scale_factor();
+                    let work_size = monitor.work_area().size;
+                    let width = (work_size.width as f64 / scale * 0.65).max(980.0);
+                    let height = (work_size.height as f64 / scale * 0.75).max(640.0);
+                    (width, height)
+                });
+                let width = match saved_settings.window_size.width {
+                    Some(value) => value.clamp(980.0, 2400.0),
+                    None => ratio_size.map(|size| size.0).unwrap_or(1280.0),
+                };
+                let height = match saved_settings.window_size.height {
+                    Some(value) => value.clamp(640.0, 1800.0),
+                    None => ratio_size.map(|size| size.1).unwrap_or(820.0),
+                };
                 let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
-                // The size is restored, but the position is never persisted.
+                // 尺寸可恢复，位置始终居中。
                 let _ = window.center();
             }
             if let Some(path) = app_data_file(&handle, "weibo-manager.sqlite3") {
@@ -82,6 +97,11 @@ pub fn run() {
             download_record::delete_download_records,
             download_record::export_download_records,
             download_record::import_download_records,
+            webdav::get_webdav_config,
+            webdav::save_webdav_config,
+            webdav::check_webdav_connection,
+            webdav::upload_download_records_webdav,
+            webdav::restore_download_records_webdav,
             delete::get_delete_posts,
             delete::set_delete_search_paused,
             delete::set_delete_search_cancelled,

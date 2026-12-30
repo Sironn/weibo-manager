@@ -14,3 +14,22 @@ src-tauri/gen/
 # 其他
 .DS_Store
 *.log
+
+# 临时文件与运行数据
+*.tmp
+tmp/
+.workbuddy/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+Cookie.json
+webdav.json
+app-settings.json
+window-size.json
+
+# 截图与临时图片（不影响 src-tauri/icons 图标）
+/screen*.png
+/Clipboard*.png
+/Manggo*.png
+
