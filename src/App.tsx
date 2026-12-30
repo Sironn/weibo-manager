@@ -6,7 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { initializeLogger, log, updateLoggerEnabled } from "./lib/logger";
 import {
   Activity, Archive, ArrowDownToLine, ArrowRight, Check, ChevronDown, CircleHelp, Copy,
-  CloudDownload, Download, Eye, EyeOff, FileImage, FolderOpen, Gauge, Home, Image, ListTodo,
+  CloudDownload, CloudUpload, Database, Download, Eye, EyeOff, FileImage, FolderOpen, Gauge, Home, Image, ListTodo,
   LockKeyhole, MessageSquare, Moon, MoreHorizontal, Play, Plus, RefreshCw, Search, Settings2,
   ShieldCheck, Sun, ThumbsDown, Trash2, Upload, UserMinus, Users, Video, X,
 } from "lucide-react";
@@ -22,6 +22,7 @@ type DownloadSummary = { user: string; downloaded: number; skipped: number; fail
 type DownloadUserDetail = { input: string; uid: string; screenName: string | null };
 type DownloadTaskConfig = { users: string[]; userDetails: DownloadUserDetail[]; downloadDir: string; dateFrom: string; dateTo: string; mediaType: string; fileTemplate: string; folderTemplate: string; modifyFileTime: boolean; livePhotoMode: "both" | "image" | "video"; downloadVideoCover: boolean; downloadRecordEnabled?: boolean; downloadRecordMode?: "database" | "both" };
 type DownloadRecordItem = { accountId: string; accountName: string; mediaId: string; role: string; postId: string; fileName: string };
+type WebdavConfig = { url: string; username: string; password: string; directory: string };
 type Task = { id: number; title: string; kind: "下载" | "删除" | "取消赞" | "评论" | "取关"; state: TaskState; progress: number; detail: string; createdAt?: string; postIds?: string[]; dateFrom?: string; dateTo?: string; keyword?: string; postType?: string; deletedOnly?: boolean; relation?: string; groupNames?: string[]; results?: DeletePostResult[]; downloadConfig?: DownloadTaskConfig; downloadResults?: DownloadSummary[] };
 type WeiboPost = { id: string; date: string; createdAt: string; kind: string; text: string; media: string; originDeleted?: boolean };
 type LikePost = { id: string; date: string; createdAt: string; text: string; media: string; author: string; deleted: boolean };
@@ -194,8 +195,11 @@ function App() {
   // 文件名与文件夹名模板分别保存；当前阶段只演示模板配置，不执行真实下载。
   const [filenameSettings, setFilenameSettings] = useState<FilenameSettings>(defaultFilenameSettings);
   // 左侧设置子菜单与变量插入目标由状态统一驱动。
-  const [settingSection, setSettingSection] = useState<"general" | "filename">("general");
+  const [settingSection, setSettingSection] = useState<"general" | "filename" | "record">("general");
   const [settingsExpanded, setSettingsExpanded] = useState(false);
+  const [showVariables, setShowVariables] = useState(false);
+  const [webdavConfig, setWebdavConfig] = useState<WebdavConfig>({ url: "", username: "", password: "", directory: "/weibo-manager" });
+  const [webdavBusy, setWebdavBusy] = useState(false);
   const [templateTarget, setTemplateTarget] = useState<"file" | "folder">("file");
   // 两个模板编辑器各自持有一个句柄，点击变量时插入到最近聚焦的那个。
   const folderTemplateRef = useRef<TemplateEditorHandle>(null);
@@ -839,12 +843,18 @@ function App() {
     let frame = 0;
     const syncSection = () => {
       frame = 0;
-      const filenameSection = document.getElementById("settings-filename");
-      if (!filenameSection) return;
-      // 文件命名区块顶部进入内容区上三分之一即视为当前区块。
+      // 各区块顶部进入内容区上三分之一即视为当前区块，取满足条件的最后一个区块。
       const viewport = scroller.getBoundingClientRect();
       const threshold = viewport.top + viewport.height * 0.35;
-      setSettingSection(filenameSection.getBoundingClientRect().top <= threshold ? "filename" : "general");
+      const sections: Array<[string, "general" | "filename" | "record"]> = [
+        ["settings-general", "general"], ["settings-filename", "filename"], ["settings-record", "record"],
+      ];
+      let active: "general" | "filename" | "record" = "general";
+      for (const [id, key] of sections) {
+        const el = document.getElementById(id);
+        if (el && el.getBoundingClientRect().top <= threshold) active = key;
+      }
+      setSettingSection(active);
     };
     const onScroll = () => { if (!frame) frame = window.requestAnimationFrame(syncSection); };
     scroller.addEventListener("scroll", onScroll, { passive: true });
@@ -1256,6 +1266,9 @@ function App() {
       setRequestMinDelay(String(config.minMs));
       setRequestMaxDelay(String(config.maxMs));
     }).catch(reason => notify(`读取请求间隔设置失败：${String(reason)}`));
+    void invoke<WebdavConfig>("get_webdav_config").then(config => {
+      setWebdavConfig({ ...config, directory: config.directory || "/weibo-manager" });
+    }).catch(reason => notify(`读取 WebDAV 配置失败：${String(reason)}`));
   }, []);
   useEffect(() => {
     if (theme !== "system") {
@@ -1651,6 +1664,32 @@ function App() {
     void invoke("save_app_setting", { key: "filenameSettings", value: next })
       .catch(reason => notify("保存命名模板失败：" + String(reason)));
   };
+  const saveWebdavConfig = (next: WebdavConfig) => {
+    setWebdavConfig(next);
+    void invoke("save_webdav_config", { config: next }).catch(reason => notify("保存 WebDAV 配置失败：" + String(reason)));
+  };
+  const runWebdavAction = async (action: "check" | "upload" | "restore") => {
+    if (webdavBusy) return;
+    setWebdavBusy(true);
+    try {
+      // 先保存当前输入框里的配置，避免异步 blur 保存与按钮操作竞争。
+      await invoke("save_webdav_config", { config: webdavConfig });
+      if (action === "check") {
+        const message = await invoke<string>("check_webdav_connection");
+        notify(message);
+      } else if (action === "upload") {
+        const count = await invoke<number>("upload_download_records_webdav");
+        notify(`已上传 ${count} 条下载记录到云端。`);
+      } else {
+        const result = await invoke<{ added: number; updated: number; ignored: number }>("restore_download_records_webdav");
+        const ignored = result.ignored > 0 ? `，忽略无效 ${result.ignored} 条` : "";
+        notify(`从云端恢复完成：新增 ${result.added} 条，更新 ${result.updated} 条${ignored}。`);
+      }
+    } catch (reason) {
+      const label = action === "check" ? "检查连接" : action === "upload" ? "上传到云端" : "从云端恢复";
+      notify(`${label}失败：${String(reason)}`);
+    } finally { setWebdavBusy(false); }
+  };
   const searchDownloadRecords = async () => {
     setRecordSearchBusy(true);
     setRecordError("");
@@ -1920,8 +1959,6 @@ function App() {
           <div className="setting-row setting-row-first"><div><strong>修改创建日期</strong><span>下载完成后把文件的创建、修改和访问时间改为微博发布时间</span></div><label className="switch-control" aria-label="修改创建日期"><input type="checkbox" checked={modifyDownloadFileTime} onChange={e => { const next = e.target.checked; setModifyDownloadFileTime(next); void invoke("save_app_setting", { key: "modifyFileTime", value: next }).catch(reason => notify("保存修改创建日期设置失败：" + String(reason))); }} /><span className="switch-track"><span className="switch-thumb" /></span></label></div>
           <div className="setting-row"><div><strong>下载视频封面图</strong><span>封面与视频共用同一个编号，只在下载视频时保存，默认关闭</span></div><label className="switch-control" aria-label="下载视频封面图"><input type="checkbox" checked={downloadVideoCover} onChange={e => { const next = e.target.checked; setDownloadVideoCover(next); void invoke("save_app_setting", { key: "downloadVideoCover", value: next }).catch(reason => notify("保存视频封面设置失败：" + String(reason))); }} /><span className="switch-track"><span className="switch-thumb" /></span></label></div>
           <div className="setting-row"><div><strong>实况照片保存方式</strong><span>静态图和实况视频分开保存，或只保留其中一种；仅视频任务不会下载实况照片</span></div><select aria-label="实况照片保存方式" value={livePhotoMode} onChange={e => { const next = e.target.value as "both" | "image" | "video"; setLivePhotoMode(next); void invoke("save_app_setting", { key: "livePhotoMode", value: next }).catch(reason => notify("保存实况照片设置失败：" + String(reason))); }}><option value="both">静态图 + 实况视频</option><option value="image">仅静态图</option><option value="video">仅实况视频</option></select></div>
-          <div className="setting-row"><div><strong>下载记录 <span className="icon-tooltip tooltip-right download-record-help" data-tooltip="开启后会记住下过的文件，下次自动跳过；关闭后只按目标文件夹里的同名文件判断" tabIndex={0} aria-label="下载记录说明"><CircleHelp size={13}/></span></strong></div><div className="download-record-controls"><label className="switch-control" aria-label="下载记录"><input type="checkbox" checked={downloadRecordEnabled} onChange={e => { const next = e.target.checked; setDownloadRecordEnabled(next); void invoke("save_app_setting", { key: "downloadRecordEnabled", value: next }).catch(reason => notify("保存下载记录设置失败：" + String(reason))); }} /><span className="switch-track"><span className="switch-thumb" /></span></label><button className="button secondary icon-tooltip tooltip-end" data-tooltip="查找和删除下载记录" aria-label="搜索下载记录" onClick={() => setShowRecordSearch(true)}><Search size={15}/></button><button className="button secondary icon-tooltip tooltip-end" data-tooltip="导出全部下载记录为 JSON 文件" aria-label="导出下载记录" disabled={recordTransferBusy} onClick={() => void exportDownloadRecords()}><Download size={15}/></button><button className="button secondary icon-tooltip tooltip-end" data-tooltip="从导出的 JSON 文件导入下载记录，与现有记录合并" aria-label="导入下载记录" disabled={recordTransferBusy} onClick={() => void importDownloadRecords()}><Upload size={15}/></button></div></div>
-          {downloadRecordEnabled && <div className="setting-row"><div><strong>判重模式</strong></div><span className="icon-tooltip tooltip-left download-record-select" data-tooltip="单一判重只看下载记录；混合判重是下载记录和目标文件夹里的同名文件，任一个命中就跳过"><select aria-label="判重模式" value={downloadRecordMode} onChange={e => { const next = e.target.value as "database" | "both"; setDownloadRecordMode(next); void invoke("save_app_setting", { key: "downloadRecordMode", value: next }).catch(reason => notify("保存判重模式失败：" + String(reason))); }}><option value="database">单一判重</option><option value="both">混合判重</option></select></span></div>}
           <div className="settings-subheading"><strong>文件与文件夹命名</strong><span>下载文件夹与文件名的命名规则，扩展名会自动补全</span></div>
           <div className="template-field">
             <Field label="下载文件夹命名模板">
@@ -1934,12 +1971,30 @@ function App() {
             <p className="template-help">文件名示例：{previewFilename}</p>
           </div>
           <div className="variable-picker">
-            <div className="variable-picker-heading"><strong>可用变量</strong><span>点击变量插入 · 当前插入目标：{templateTarget === "file" ? "文件名模板" : "文件夹模板"}</span></div>
-            <div className="variable-grid">{filenameVariables.map((variable: TemplateVariable) => <button type="button" className="variable-chip icon-tooltip" key={variable.token} data-tooltip={variable.description} onMouseDown={e => e.preventDefault()} onClick={() => {
+            <button type="button" className="variable-picker-heading variable-toggle" aria-expanded={showVariables} onClick={() => setShowVariables(open => !open)}>
+              <strong>可用变量</strong>
+              <span className="variable-toggle-right"><span>点击变量插入 · 当前插入目标：{templateTarget === "file" ? "文件名模板" : "文件夹模板"}</span><ChevronDown size={14} className={showVariables ? "nav-chevron expanded" : "nav-chevron"}/></span>
+            </button>
+            {showVariables && <div className="variable-grid">{filenameVariables.map((variable: TemplateVariable) => <button type="button" className="variable-chip icon-tooltip" key={variable.token} data-tooltip={variable.description} onMouseDown={e => e.preventDefault()} onClick={() => {
               // 插入到最近聚焦的模板编辑器光标处；没聚焦过则追加到末尾。
               const editor = templateTarget === "file" ? fileTemplateRef.current : folderTemplateRef.current;
               editor?.insertToken(variable.token);
-            }}><code>{variable.token}</code><span>{variable.label}</span></button>)}</div>
+            }}><code>{variable.token}</code><span>{variable.label}</span></button>)}</div>}
+          </div>
+        </section>
+        <section className="panel settings-section" id="settings-record">
+          <div className="panel-title"><div><strong>下载记录设置</strong><span>管理下载判重记录、判重模式和记录备份</span></div></div>
+          <div className="setting-row setting-row-first"><div><strong>下载记录 <span className="icon-tooltip tooltip-right download-record-help" data-tooltip="开启后会记住下过的文件，下次自动跳过；关闭后只按目标文件夹里的同名文件判断" tabIndex={0} aria-label="下载记录说明"><CircleHelp size={13}/></span></strong></div><div className="download-record-controls"><label className="switch-control" aria-label="下载记录"><input type="checkbox" checked={downloadRecordEnabled} onChange={e => { const next = e.target.checked; setDownloadRecordEnabled(next); void invoke("save_app_setting", { key: "downloadRecordEnabled", value: next }).catch(reason => notify("保存下载记录设置失败：" + String(reason))); }} /><span className="switch-track"><span className="switch-thumb" /></span></label><button className="button secondary icon-tooltip tooltip-end" data-tooltip="查找和删除下载记录" aria-label="搜索下载记录" onClick={() => setShowRecordSearch(true)}><Search size={15}/></button><button className="button secondary icon-tooltip tooltip-end" data-tooltip="导出全部下载记录为 JSON 文件" aria-label="导出下载记录" disabled={recordTransferBusy} onClick={() => void exportDownloadRecords()}><Download size={15}/></button><button className="button secondary icon-tooltip tooltip-end" data-tooltip="从导出的 JSON 文件导入下载记录，与现有记录合并" aria-label="导入下载记录" disabled={recordTransferBusy} onClick={() => void importDownloadRecords()}><Upload size={15}/></button></div></div>
+          {downloadRecordEnabled && <div className="setting-row"><div><strong>判重模式</strong></div><span className="icon-tooltip tooltip-left download-record-select" data-tooltip="单一判重只看下载记录；混合判重是下载记录和目标文件夹里的同名文件，任一个命中就跳过"><select aria-label="判重模式" value={downloadRecordMode} onChange={e => { const next = e.target.value as "database" | "both"; setDownloadRecordMode(next); void invoke("save_app_setting", { key: "downloadRecordMode", value: next }).catch(reason => notify("保存判重模式失败：" + String(reason))); }}><option value="database">单一判重</option><option value="both">混合判重</option></select></span></div>}
+          <div className="settings-subheading"><strong>WebDAV 同步</strong><span>只同步下载记录到 WebDAV；云端固定一份备份，恢复时与本地记录合并</span></div>
+          <div className="webdav-form">
+            <Field label="WebDAV 地址"><input placeholder="https://example.com/dav" value={webdavConfig.url} onChange={e => setWebdavConfig({ ...webdavConfig, url: e.target.value })} onBlur={() => saveWebdavConfig(webdavConfig)} /></Field>
+            <div className="webdav-grid">
+              <Field label="用户名"><input autoComplete="off" placeholder="WebDAV 用户名" value={webdavConfig.username} onChange={e => setWebdavConfig({ ...webdavConfig, username: e.target.value })} onBlur={() => saveWebdavConfig(webdavConfig)} /></Field>
+              <Field label="密码"><input type="password" autoComplete="new-password" placeholder="密码或应用专用密码" value={webdavConfig.password} onChange={e => setWebdavConfig({ ...webdavConfig, password: e.target.value })} onBlur={() => saveWebdavConfig(webdavConfig)} /></Field>
+            </div>
+            <Field label="远端目录"><input placeholder="/weibo-manager" value={webdavConfig.directory} onChange={e => setWebdavConfig({ ...webdavConfig, directory: e.target.value })} onBlur={() => saveWebdavConfig(webdavConfig)} /></Field>
+            <div className="webdav-actions"><button className="button secondary" disabled={webdavBusy || !webdavConfig.url.trim()} onClick={() => void runWebdavAction("check")}><ShieldCheck size={15}/> 检查连接</button><button className="button primary" disabled={webdavBusy || !webdavConfig.url.trim()} onClick={() => void runWebdavAction("upload")}><CloudUpload size={15}/> 上传到云端</button><button className="button secondary" disabled={webdavBusy || !webdavConfig.url.trim()} onClick={() => void runWebdavAction("restore")}><CloudDownload size={15}/> 从云端恢复</button></div>
           </div>
         </section>
 
@@ -1974,7 +2029,7 @@ function App() {
   };
   // 应用外壳固定视口尺寸，滚动仅交由右侧内容区处理。
   return <div className={dark ? "app-shell dark" : "app-shell"}>
-    <aside className="sidebar"><div className="brand"><div className="brand-mark"><img src="/weibo-logo.svg" alt="" /></div><div><strong>Weibo Manager</strong><span>微博管理工作台</span></div></div><nav>{["概览","微博管理","系统"].map(group => <div className="nav-group" key={group}><div className="nav-group-label">{group}</div>{nav.filter(item => item.group === group).map(item => { const Icon = item.icon; return <React.Fragment key={item.id}><button className={page === item.id ? "nav-item active" : "nav-item"} onClick={() => { if (item.id === "settings") { if (page === "settings" && settingsExpanded) { setSettingsExpanded(false); } else { setPage("settings"); setSettingsExpanded(true); setSettingSection("general"); } } else { setPage(item.id); setSettingsExpanded(false); } }}><Icon size={17}/><span>{item.label}</span>{item.id === "tasks" && <span className="nav-count">{tasks.length}</span>}{item.id === "settings" && <ChevronDown size={14} className={settingsExpanded ? "nav-chevron expanded" : "nav-chevron"}/>}</button>{item.id === "settings" && page === "settings" && settingsExpanded && <div className="settings-subnav"><button className={settingSection === "general" ? "settings-subnav-item active" : "settings-subnav-item"} onClick={() => { setSettingSection("general"); setSettingsExpanded(true); document.getElementById("settings-general")?.scrollIntoView({behavior:"smooth",block:"start"}); }}><Settings2 size={14}/>常规设置</button><button className={settingSection === "filename" ? "settings-subnav-item active" : "settings-subnav-item"} onClick={() => { setSettingSection("filename"); setSettingsExpanded(true); document.getElementById("settings-filename")?.scrollIntoView({behavior:"smooth",block:"start"}); }}><CloudDownload size={14}/>下载设置</button></div>}</React.Fragment>; })}</div>)}</nav></aside>
+    <aside className="sidebar"><div className="brand"><div className="brand-mark"><img src="/weibo-logo.svg" alt="" /></div><div><strong>Weibo Manager</strong><span>微博管理工作台</span></div></div><nav>{["概览","微博管理","系统"].map(group => <div className="nav-group" key={group}><div className="nav-group-label">{group}</div>{nav.filter(item => item.group === group).map(item => { const Icon = item.icon; return <React.Fragment key={item.id}><button className={page === item.id ? "nav-item active" : "nav-item"} onClick={() => { if (item.id === "settings") { if (page === "settings" && settingsExpanded) { setSettingsExpanded(false); } else { setPage("settings"); setSettingsExpanded(true); setSettingSection("general"); } } else { setPage(item.id); setSettingsExpanded(false); } }}><Icon size={17}/><span>{item.label}</span>{item.id === "tasks" && <span className="nav-count">{tasks.length}</span>}{item.id === "settings" && <ChevronDown size={14} className={settingsExpanded ? "nav-chevron expanded" : "nav-chevron"}/>}</button>{item.id === "settings" && page === "settings" && settingsExpanded && <div className="settings-subnav"><button className={settingSection === "general" ? "settings-subnav-item active" : "settings-subnav-item"} onClick={() => { setSettingSection("general"); setSettingsExpanded(true); document.getElementById("settings-general")?.scrollIntoView({behavior:"smooth",block:"start"}); }}><Settings2 size={14}/>常规设置</button><button className={settingSection === "filename" ? "settings-subnav-item active" : "settings-subnav-item"} onClick={() => { setSettingSection("filename"); setSettingsExpanded(true); document.getElementById("settings-filename")?.scrollIntoView({behavior:"smooth",block:"start"}); }}><CloudDownload size={14}/>下载设置</button><button className={settingSection === "record" ? "settings-subnav-item active" : "settings-subnav-item"} onClick={() => { setSettingSection("record"); setSettingsExpanded(true); document.getElementById("settings-record")?.scrollIntoView({behavior:"smooth",block:"start"}); }}><Database size={14}/>下载记录</button></div>}</React.Fragment>; })}</div>)}</nav></aside>
     <main className="main-area"><div className={page === "dashboard" || page === "accounts" ? "content content-centered" : page === "tasks" ? "content task-center-content" : "content"}>{renderPage()}</div></main>
     {toast && <div className="toast"><Check size={17}/>{toast}</div>}
   </div>;

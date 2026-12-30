@@ -741,6 +741,20 @@ select{
 /* 抵消 .setting-row>div span 的块级与 margin-top 规则，保持开关轨道 flex 居中和圆形滑块位置。 */
 .download-record-controls .switch-track { display: inline-flex; margin-top: 0; }
 .download-record-controls .switch-thumb { margin-top: 0; }
+
+/* 可用变量折叠开关 */
+.variable-toggle { width: 100%; border: 0; background: transparent; padding: 0; text-align: left; cursor: pointer; }
+.variable-toggle:hover strong { color: var(--accent, #4e68d9); }
+.variable-toggle-right { display: inline-flex; align-items: center; gap: 8px; }
+.variable-toggle-right > span { font-size: 10px; }
+.variable-toggle .nav-chevron { margin-left: 0; color: var(--muted); }
+
+/* WebDAV 同步表单 */
+.webdav-form { display: grid; gap: 14px; padding: 0 20px; }
+.webdav-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.webdav-form .field { margin: 0; }
+.webdav-form .field > span { font-size: 11px; font-weight: 700; color: var(--text); }
+.webdav-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
 /* 右侧按钮的提示气泡改为右边缘对齐，向左展开，避免超出窗口。 */
 .icon-tooltip.tooltip-end::after { left: auto; right: 0; transform: translate(0, 3px); }
 .icon-tooltip.tooltip-end:hover::after, .icon-tooltip.tooltip-end:focus-visible::after { transform: translate(0, 0); }
